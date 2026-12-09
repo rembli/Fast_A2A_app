@@ -1,22 +1,21 @@
 """Agent-card OAuth2 security advertisement (``apply_agent_card_security``).
 
-When a ``bearer_audience`` is configured the agent's ``/a2a`` surface requires a
-bearer token for that audience. The card is stamped with a standard A2A OAuth2
-security scheme carrying the ready-to-use ``<audience>/.default`` scope and the
-OIDC metadata URL, so a remote caller that resolves the card can mint the right
-token with no pre-shared configuration. Without a bearer audience, or when the
-author already declared security, the card is left untouched.
+The card advertises exactly the caller kinds the agent admits (``OIDCSettings.callers``):
+an ``entra-app`` client-credentials scheme for application callers, an ``entra-user``
+authorization-code scheme for delegated callers, one security requirement per scheme
+(alternatives), and an EMPTY requirement when anonymous callers are admitted. Without
+sign-in enabled, or when the author already declared security, the card is left untouched.
 """
 
 from a2a.types import AgentCapabilities, AgentCard, SecurityScheme
 
 from fast_a2a_app.auth import OIDCSettings, apply_agent_card_security
 
-_ENTRA_DISCOVERY = (
-    "https://login.microsoftonline.com/e8701075-0d9e-4ea1-991d-5a0d110a5d29"
-    "/v2.0/.well-known/openid-configuration"
-)
-_AUD = "api://c0f9c2a6-95dd-4210-bce0-f7a65c80b0f1"
+_TENANT = "e8701075-0d9e-4ea1-991d-5a0d110a5d29"
+_CLIENT = "c0f9c2a6-95dd-4210-bce0-f7a65c80b0f1"
+_ENTRA_DISCOVERY = f"https://login.microsoftonline.com/{_TENANT}/v2.0/.well-known/openid-configuration"
+_APP_SCOPE = f"{_CLIENT}/.default"
+_USER_SCOPE = f"{_CLIENT}/access_as_user"
 
 
 def _card(name="Agent"):
@@ -24,53 +23,68 @@ def _card(name="Agent"):
 
 
 def _settings(**over):
-    base = dict(
-        client_id="c",
-        client_secret="s",
-        discovery_url=_ENTRA_DISCOVERY,
-        bearer_audience=_AUD,
-    )
+    base = {"client_id": _CLIENT, "tenant_id": _TENANT}
     base.update(over)
     return OIDCSettings(**base)
 
 
-def test_advertises_scope_and_endpoints():
-    # Default flow is "app" → client_credentials with the .default scope.
+def _requirements(card):
+    return [dict((k, list(v.list)) for k, v in r.schemes.items()) for r in card.security_requirements]
+
+
+def test_default_advertises_app_and_user_as_alternatives():
     card = apply_agent_card_security(_card("Data Analysis Agent"), _settings())
-    assert set(card.security_schemes.keys()) == {"entra"}
-    flow = card.security_schemes["entra"].oauth2_security_scheme.flows.client_credentials
-    scope = f"{_AUD}/.default"
-    assert scope in flow.scopes
-    assert flow.token_url.endswith("/oauth2/v2.0/token")
-    assert card.security_schemes["entra"].oauth2_security_scheme.oauth2_metadata_url == _ENTRA_DISCOVERY
-    # The requirement references the scheme + scope so a client knows what to request.
-    assert len(card.security_requirements) == 1
-    assert list(card.security_requirements[0].schemes["entra"].list) == [scope]
+    assert set(card.security_schemes.keys()) == {"entra-app", "entra-user"}
+    app = card.security_schemes["entra-app"].oauth2_security_scheme
+    assert _APP_SCOPE in app.flows.client_credentials.scopes
+    assert app.flows.client_credentials.token_url == f"https://login.microsoftonline.com/{_TENANT}/oauth2/v2.0/token"
+    assert app.oauth2_metadata_url == _ENTRA_DISCOVERY
+    assert not app.flows.HasField("authorization_code")
+    user = card.security_schemes["entra-user"].oauth2_security_scheme
+    assert _USER_SCOPE in user.flows.authorization_code.scopes
+    assert user.flows.authorization_code.authorization_url.endswith("/oauth2/v2.0/authorize")
+    assert not user.flows.HasField("client_credentials")
+    # One requirement per scheme: a caller satisfies either.
+    assert _requirements(card) == [{"entra-app": [_APP_SCOPE]}, {"entra-user": [_USER_SCOPE]}]
 
 
-def test_user_flow_advertises_authorization_code_with_named_scope():
-    # bearer_flow="user" → delegated authorization_code flow with access_as_user.
-    card = apply_agent_card_security(_card("Status Agent"), _settings(bearer_flow="user"))
-    oauth2 = card.security_schemes["entra"].oauth2_security_scheme
-    flow = oauth2.flows.authorization_code
-    scope = f"{_AUD}/access_as_user"
-    assert scope in flow.scopes
-    assert flow.authorization_url.endswith("/oauth2/v2.0/authorize")
-    assert flow.token_url.endswith("/oauth2/v2.0/token")
-    # app flow is NOT advertised in user mode
-    assert not oauth2.flows.HasField("client_credentials")
-    assert list(card.security_requirements[0].schemes["entra"].list) == [scope]
+def test_app_only():
+    card = apply_agent_card_security(_card(), _settings(callers={"app"}))
+    assert set(card.security_schemes.keys()) == {"entra-app"}
+    assert _requirements(card) == [{"entra-app": [_APP_SCOPE]}]
 
 
-def test_noop_without_bearer_audience():
-    card = apply_agent_card_security(_card(), _settings(bearer_audience=None))
+def test_user_only_with_custom_scope_name():
+    card = apply_agent_card_security(_card("Status Agent"), _settings(callers={"user"}, bearer_user_scope="Agent.Call"))
+    assert set(card.security_schemes.keys()) == {"entra-user"}
+    assert _requirements(card) == [{"entra-user": [f"{_CLIENT}/Agent.Call"]}]
+
+
+def test_anonymous_is_an_empty_requirement():
+    # anonymous + app: the empty requirement says "no auth is also fine".
+    card = apply_agent_card_security(_card(), _settings(callers={"anonymous", "app"}))
+    assert set(card.security_schemes.keys()) == {"entra-app"}
+    assert _requirements(card) == [{"entra-app": [_APP_SCOPE]}, {}]
+    # anonymous only: no schemes, just the empty requirement.
+    card = apply_agent_card_security(_card(), _settings(callers={"anonymous"}))
+    assert len(card.security_schemes) == 0 and _requirements(card) == [{}]
+
+
+def test_deprecated_flow_and_optional_still_shape_the_card():
+    card = apply_agent_card_security(_card(), _settings(bearer_flow="user"))
+    assert set(card.security_schemes.keys()) == {"entra-user"}
+    card = apply_agent_card_security(_card(), _settings(bearer_flow="app", bearer_optional=True))
+    assert _requirements(card) == [{"entra-app": [_APP_SCOPE]}, {}]
+
+
+def test_noop_when_sign_in_disabled():
+    card = apply_agent_card_security(_card(), OIDCSettings())
     assert len(card.security_schemes) == 0
     assert len(card.security_requirements) == 0
 
 
 def test_respects_author_declared_security():
     card = _card()
-    # Author already put something under security_schemes — leave it alone.
     card.security_schemes["custom"].CopyFrom(SecurityScheme())
     apply_agent_card_security(card, _settings())
     assert set(card.security_schemes.keys()) == {"custom"}
@@ -79,14 +93,5 @@ def test_respects_author_declared_security():
 def test_idempotent():
     card = apply_agent_card_security(_card(), _settings())
     apply_agent_card_security(card, _settings())
-    assert len(card.security_requirements) == 1
-    assert set(card.security_schemes.keys()) == {"entra"}
-
-
-def test_generic_oidc_leaves_endpoints_empty_but_sets_metadata_url():
-    disc = "https://accounts.example.com/.well-known/openid-configuration"
-    card = apply_agent_card_security(_card(), _settings(discovery_url=disc))
-    flow = card.security_schemes["entra"].oauth2_security_scheme.flows.client_credentials
-    assert flow.token_url == ""
-    assert card.security_schemes["entra"].oauth2_security_scheme.oauth2_metadata_url == disc
-    assert f"{_AUD}/.default" in flow.scopes
+    assert len(card.security_requirements) == 2
+    assert set(card.security_schemes.keys()) == {"entra-app", "entra-user"}

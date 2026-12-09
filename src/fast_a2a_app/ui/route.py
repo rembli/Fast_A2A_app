@@ -37,6 +37,7 @@ _HTML_PATH = _UI_DIR / "index.html"
 _CSS_PATH = _UI_DIR / "styles.css"
 _JS_PATH = _UI_DIR / "app.js"
 _LOGO_PATH = _UI_DIR / "a2a-ui.png"
+_MSAL_PATH = _UI_DIR / "vendor" / "msal-browser.min.js"
 _RENDERERS_DIR = _UI_DIR / "renderers"
 _CONFIG_PLACEHOLDER = "/* UI_CONFIG */"
 _RENDERERS_PLACEHOLDER = "/* DATA_TYPE_RENDERERS */"
@@ -96,10 +97,7 @@ def build_a2a_ui(
     *,
     file_upload_api: str | None = None,
     accepted_file_types: Iterable[str] | str | None = None,
-    login_url: str | None = None,
-    logout_url: str | None = None,
-    auth_status_url: str | None = None,
-    user_info_url: str | None = None,
+    auth_config_url: str | None = None,
 ) -> Starlette:
     """Build a chat UI Starlette app with the given configuration.
 
@@ -117,38 +115,19 @@ def build_a2a_ui(
             (``image/png,image/jpeg,image/webp,image/gif``) so existing
             callers keep their behaviour. Ignored when
             ``file_upload_api`` is ``None``.
-        login_url: URL the chat UI navigates to when the user clicks the
-            header "Sign in" link or the "Sign in" CTA inside the
-            "agent requires sign-in" panel that appears after a 401
-            response from ``/a2a/``.
-        logout_url: URL the chat UI navigates to when the user clicks the
-            header "Sign out" link. The link is shown only after a
-            probe of ``auth_status_url`` confirms an authenticated
-            session — otherwise the header shows "Sign in".
-        auth_status_url: Optional read-only endpoint the chat UI polls
-            on boot (and after a 401) to determine which link to render
-            in the header. It must respond ``200`` with JSON
-            ``{"authenticated": bool}`` for every caller — no auth
-            middleware on this path. Without it the header falls back
-            to showing "Sign in" (if ``login_url`` is configured) so
-            unauthenticated users aren't presented with a misleading
-            "Sign out".
-        user_info_url: Optional read-only endpoint the chat UI fetches on
-            boot to show the signed-in user's name in the header, just
-            left of the Sign-out link. It must respond ``200`` with JSON
-            ``{"user": {"name": str, "email": str}}`` (``user`` may be
-            ``null`` when nobody is signed in). ``fast_a2a_app.auth``
-            exposes this at ``/api/me``; pass it via
-            :func:`fast_a2a_app.auth.auth_ui_kwargs`. Without it no name
-            badge is shown.
+        auth_config_url: Optional endpoint returning the Entra SPA sign-in
+            settings as JSON (``{"enabled", "clientId", "authority",
+            "scopes"}``). When ``enabled`` is true the chat UI loads MSAL.js,
+            signs the user in (redirecting to Entra when needed) and sends
+            the ID token as ``Authorization: Bearer`` on every API call; a
+            401 sends the user back to sign-in. Pass it via
+            :func:`fast_a2a_app.auth.auth_ui_kwargs`. Without it the UI
+            runs open with no sign-in.
     """
     config = {
         "fileUploadApi": file_upload_api,
         "acceptedFileTypes": _normalise_accepted_file_types(accepted_file_types),
-        "loginUrl": (login_url or "").strip() or None,
-        "logoutUrl": (logout_url or "").strip() or None,
-        "authStatusUrl": (auth_status_url or "").strip() or None,
-        "userInfoUrl": (user_info_url or "").strip() or None,
+        "authConfigUrl": (auth_config_url or "").strip() or None,
         "libraryVersion": _LIBRARY_VERSION,
     }
     config_js = f"window.UI_CONFIG = {json.dumps(config)};"
@@ -168,6 +147,7 @@ def build_a2a_ui(
     css_bytes = _CSS_PATH.read_bytes()
     js_bytes = _JS_PATH.read_bytes()
     logo_bytes = _LOGO_PATH.read_bytes()
+    msal_bytes = _MSAL_PATH.read_bytes()
 
     async def _index(_: Request) -> HTMLResponse:
         return HTMLResponse(html)
@@ -193,11 +173,19 @@ def build_a2a_ui(
             headers={"Cache-Control": "public, max-age=86400"},
         )
 
+    async def _msal(_: Request) -> Response:
+        return Response(
+            content=msal_bytes,
+            media_type="text/javascript; charset=utf-8",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
+
     return Starlette(routes=[
         Route("/", _index),
         Route("/styles.css", _styles),
         Route("/app.js", _app_js),
         Route("/a2a-ui.png", _logo),
+        Route("/vendor/msal-browser.min.js", _msal),
     ])
 
 

@@ -37,17 +37,17 @@ finalize any task a previous process left mid-flight (crash / restart) — stop
 the server mid-reply, restart it, and the stuck task settles instead of
 hanging the UI forever.
 
-**2. Generic OIDC sign-in (`install_auth`).** One call gates the whole app
-behind OpenID Connect. Microsoft Entra ID is the default; any other provider
-works via the `OIDC_*` vars. No MSAL.
+**2. Microsoft Entra sign-in (`install_auth`).** One call adds a bearer-token
+gate in front of the whole app. The chat UI signs users in with MSAL.js (SPA
+flow, no client secret) and sends the ID token as the bearer.
 
 ```python
 # main.py (module level)
-SETTINGS = install_auth(app)                    # reads ENTRA_* / OIDC_* from env
+SETTINGS = install_auth(app)                    # reads ENTRA_CLIENT_ID / ENTRA_TENANT_ID
 ```
 
-**3. Signed-in user's name in the UI (`auth_ui_kwargs`).** Wires the header's
-Sign-in / Sign-out link *and* the name badge in one line.
+**3. Sign-in wiring in the UI (`auth_ui_kwargs`).** Points the UI at
+`/api/auth-config`, which tells the browser the client id and authority.
 
 ```python
 app.mount("/", build_a2a_ui(**auth_ui_kwargs(SETTINGS)))
@@ -81,34 +81,31 @@ Restart the server and your conversation history is still there.
 Auth stays **off** until you supply credentials. To see the login gate and the
 name badge, add a provider to `examples/.env`:
 
-**Microsoft Entra ID** (the default — set these three):
+Set these two (no client secret — the SPA never holds one):
 
 ```bash
 ENTRA_CLIENT_ID=<application-client-id>
-ENTRA_CLIENT_SECRET=<client-secret>
 ENTRA_TENANT_ID=<directory-tenant-id>
 ```
 
-**Any other OIDC provider** (generic):
+With both present:
 
-```bash
-OIDC_CLIENT_ID=<client-id>
-OIDC_CLIENT_SECRET=<client-secret>
-OIDC_ISSUER=https://accounts.google.com       # discovery is auto-derived
-# OIDC_SCOPES=openid profile email            # optional
-```
+- every route except the UI shell, `/health`, `/ready`, and the agent card
+  requires an `Authorization: Bearer` token; a browser without one is shown
+  the sign-in prompt, and API calls get a bare `401` with a `WWW-Authenticate`
+  challenge;
+- the header shows the signed-in user's **name** after login;
+- a backend caller that shares the login can send the same token as a bearer,
+  with no browser involved;
+- `A2A_CALLERS` (default `app,user`) says who may call: add `anonymous` to admit
+  callers without a token, or narrow it to `app` (services with a managed
+  identity) or `user` (signed-in or on-behalf-of users). The agent greets a
+  signed-in user by name and tells a service which identity it saw, via
+  `get_caller(context)`.
 
-With credentials present:
-
-- every route is gated — an unauthenticated browser is redirected to
-  `/auth/login`, and API/SSE paths (`/a2a`, `/api/`, `/uploads`) get a bare
-  `401`;
-- after login the header shows **Sign out** and the signed-in user's **name**;
-- the session is a signed cookie keyed by `SESSION_SECRET` (falls back to the
-  client secret).
-
-> **Redirect URI.** OIDC providers only redirect back to pre-registered URLs.
-> This app's callback is `https://<app-host>/auth/callback` (derived from the
-> request host). Register that exact URI on your app registration, or set
-> `OIDC_REDIRECT_URI` to pin it. Running over plain `http://localhost` works
-> only if your provider allows it; otherwise test behind an HTTPS tunnel.
+> **Redirect URI.** The app registration must list the origin root of this app
+> (for example `https://<app-host>/`) as a **Single-page application** redirect
+> URI. Do not add a client
+> secret or a web redirect URI; a confidential-client registration fails with
+> `AADSTS50011`. Running over plain `http://localhost` works only if the
+> registration allows it.

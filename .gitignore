@@ -1,6 +1,7 @@
 Makefile
 .env
 .claude
+.ruff_cache
 tmp/
 
 # image_creator local image cache

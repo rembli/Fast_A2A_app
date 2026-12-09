@@ -2,7 +2,7 @@
 agent.py — Secure Agent (pydantic-ai)
 
 A small **pydantic-ai** assistant used to exercise the full secure stack in
-``main.py``: a persistent ``SqliteTaskStore`` and generic OIDC / Microsoft
+``main.py``: a persistent ``SqliteTaskStore`` and Microsoft
 Entra sign-in.
 
 The agent itself is deliberately minimal — the point of this example is the
@@ -14,6 +14,7 @@ progress entry land in the SQLite progress log and replay on resubscribe.
 Authentication to the model uses AzureCliCredential (managed identity, CLI
 login, or environment credentials — whatever is available).
 """
+import os
 from __future__ import annotations
 
 from collections.abc import AsyncIterable
@@ -41,7 +42,7 @@ from pydantic_ai.models.openai import OpenAIModel
 from pydantic_ai.providers.openai import OpenAIProvider
 
 from config import APP_BASE_URL, AZURE_AI_BASE_URL, AZURE_AI_DEPLOYMENT_NAME
-from fast_a2a_app import report_progress
+from fast_a2a_app import get_caller, report_progress
 
 # ── Agent card ────────────────────────────────────────────────────────────────
 
@@ -146,9 +147,21 @@ def build_message_history(context: RequestContext) -> list[ModelMessage]:
 # ── A2A invoke entry points ───────────────────────────────────────────────────
 
 
+def _with_caller(prompt: str, context: RequestContext) -> str:
+    """Tell the model who is asking. ``get_caller`` reads what the bearer gate established:
+    a signed-in (or on-behalf-of) user, a service with an application token, or nobody."""
+    who = get_caller(context)
+    if who.is_user:
+        via = f" through the service {who.app_name or who.app_id}" if who.app_id and who.app_id != os.environ.get("ENTRA_CLIENT_ID") else ""
+        return f"The user you are talking to is {who.user_name or who.user_email}{via}.\n\n{prompt}"
+    if who.is_app:
+        return f"You are being called by the service {who.app_name or who.app_id}, not by a person.\n\n{prompt}"
+    return prompt
+
+
 async def invoke(prompt: str, context: RequestContext) -> str:
     """Non-streaming entry — runs the full tool-call chain and returns text."""
-    result = await assistant.run(prompt, message_history=build_message_history(context))
+    result = await assistant.run(_with_caller(prompt, context), message_history=build_message_history(context))
     return str(result.output or "").strip() or "(no response)"
 
 
@@ -160,7 +173,7 @@ async def stream_invoke(prompt: str, context: RequestContext) -> AsyncIterable[s
     progress log) on its own path.
     """
     async with assistant.run_stream(
-        prompt, message_history=build_message_history(context),
+        _with_caller(prompt, context), message_history=build_message_history(context),
     ) as stream:
         async for text in stream.stream_text(delta=True):
             if text:

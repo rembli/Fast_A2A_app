@@ -157,7 +157,7 @@ window.A2A_RENDERERS["DOCUMENT"] = (value) => {
         const doc = docs[idx];
         if (!doc) return;
         if (doc.thumbnailUrl) {
-            img.src = doc.thumbnailUrl;
+            setAssetSrc(img, doc.thumbnailUrl);
             img.style.display = '';
             placeholder.style.display = 'none';
         } else {
@@ -265,7 +265,7 @@ window.A2A_RENDERERS["DOCUMENT"] = (value) => {
                 'img',
                 'block max-w-[min(1100px,100%)] w-full h-auto rounded shadow-lg bg-white'
             );
-            pageImg.src = doc.pages[i];
+            setAssetSrc(pageImg, doc.pages[i]);
             pageImg.alt = `Slide ${i + 1}`;
             pageImg.loading = i === 0 ? 'eager' : 'lazy';
             modalContent.appendChild(pageImg);

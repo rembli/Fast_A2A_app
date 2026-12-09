@@ -73,7 +73,7 @@ window.A2A_RENDERERS = window.A2A_RENDERERS || {};
         // ── Folium HTML path: render an iframe ──────────────────────
         if (value.html_url) {
             const iframe = document.createElement('iframe');
-            iframe.src = value.html_url;
+            setAssetSrc(iframe, value.html_url);
             iframe.style.height = '70vh';
             iframe.style.minHeight = '400px';
             iframe.style.width = '100%';

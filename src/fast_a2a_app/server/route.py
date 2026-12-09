@@ -68,6 +68,7 @@ from a2a.server.agent_execution.simple_request_context_builder import (
     SimpleRequestContextBuilder,
 )
 from a2a.server.context import ServerCallContext
+from a2a.server.routes.common import DefaultServerCallContextBuilder
 from a2a.server.events import EventQueue
 from a2a.server.request_handlers import DefaultRequestHandler, validate_request_params
 from a2a.server.routes import create_agent_card_routes, create_jsonrpc_routes
@@ -90,6 +91,7 @@ from starlette.routing import Router
 
 from .task_stores import A2ATaskStore, MemoryTaskStore
 from .utils import _current_executor, _current_task_id
+from ..auth import _current_caller, get_caller
 
 log = logging.getLogger(__name__)
 
@@ -236,6 +238,20 @@ def format_history(
 # ── Request context builder ───────────────────────────────────────────────────
 
 
+class CallerAwareServerCallContextBuilder(DefaultServerCallContextBuilder):
+    """ServerCallContextBuilder that carries the gate's :class:`~fast_a2a_app.auth.Caller`
+    from ``request.state`` into ``ServerCallContext.state["caller"]``, where
+    :func:`~fast_a2a_app.auth.get_caller` reads it. Anonymous when no gate ran."""
+
+    def build(self, request) -> ServerCallContext:
+        from ..auth import Caller
+
+        context = super().build(request)
+        caller = request.scope.get("state", {}).get("caller")
+        context.state["caller"] = caller if isinstance(caller, Caller) else Caller.anonymous()
+        return context
+
+
 class ContextAwareRequestContextBuilder(SimpleRequestContextBuilder):
     """RequestContextBuilder that enriches each request with full conversation history."""
 
@@ -374,6 +390,7 @@ class ConfigurableAgentExecutor(AgentExecutor):
         self._task_contexts[task_id] = context_id
         executor_token = _current_executor.set(self)
         task_id_token = _current_task_id.set(task_id)
+        caller_token = _current_caller.set(get_caller(context))
 
         await event_queue.enqueue_event(task)
         await event_queue.enqueue_event(
@@ -568,6 +585,7 @@ class ConfigurableAgentExecutor(AgentExecutor):
             self._running_tasks.pop(task_id, None)
             self._task_contexts.pop(task_id, None)
             _current_task_id.reset(task_id_token)
+            _current_caller.reset(caller_token)
             _current_executor.reset(executor_token)
 
     async def _stream_response(
@@ -1372,5 +1390,7 @@ def build_a2a_app(
     )
     return Router(routes=(
         create_agent_card_routes(agent_card) +
-        create_jsonrpc_routes(request_handler, rpc_url="/")
+        create_jsonrpc_routes(
+            request_handler, rpc_url="/", context_builder=CallerAwareServerCallContextBuilder(),
+        )
     ))

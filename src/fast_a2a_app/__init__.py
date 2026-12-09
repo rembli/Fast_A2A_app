@@ -93,7 +93,16 @@ from .server import (
     text_artifact,
 )
 from .ui import a2a_ui, build_a2a_ui
-from .auth import OIDCSettings, apply_agent_card_security, auth_ui_kwargs, install_auth
+from .auth import (
+    CALLER_KINDS,
+    Caller,
+    OIDCSettings,
+    apply_agent_card_security,
+    auth_ui_kwargs,
+    current_caller,
+    get_caller,
+    install_auth,
+)
 
 __all__ = [
     # Server
@@ -133,11 +142,15 @@ __all__ = [
     # UI
     "a2a_ui",
     "build_a2a_ui",
-    # Auth (generic OIDC; Microsoft Entra ID by default)
+    # Auth (Microsoft Entra ID, SPA sign-in + bearer gate)
     "install_auth",
     "auth_ui_kwargs",
     "apply_agent_card_security",
     "OIDCSettings",
+    "Caller",
+    "CALLER_KINDS",
+    "get_caller",
+    "current_caller",
     # Meta
     "__version__",
 ]

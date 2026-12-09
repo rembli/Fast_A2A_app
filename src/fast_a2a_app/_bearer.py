@@ -1,20 +1,14 @@
 """Bearer-token validation for the auth gate.
 
-By default the gate (``RequireAuthMiddleware``) admits only requests that carry
-the browser **session cookie** set at interactive sign-in. That blocks
-*service-to-service* callers — another backend (e.g. an orchestrator calling
-this agent's ``/a2a``) has no cookie, only an OAuth **access token**.
+The gate (``RequireAuthMiddleware``) admits a request only when it carries a
+valid ``Authorization: Bearer <jwt>``. The browser sends the Entra ID token it
+obtained at sign-in; a backend caller that shares that login sends the same
+token, so no browser is needed.
 
-When a ``bearer_audience`` is configured, this module lets the gate also accept a
-valid ``Authorization: Bearer <jwt>`` on the API surfaces: the token's signature
-(provider JWKS), issuer, audience, and expiry are verified. A caller that
-presents a token minted for this service's audience is then authenticated —
-enabling OBO (the end user's identity forwarded) or client-credentials (the
-caller's own app identity).
-
-Validation is opt-in: with no ``bearer_audience`` set, behaviour is unchanged.
-Keys are discovered from the same OIDC metadata the sign-in flow already uses and
-cached in memory, refetched when an unknown ``kid`` appears (provider rotation).
+The token's signature (provider JWKS), issuer, audience, and expiry are verified.
+The audience is the configured client id, unless ``accept_any_audience`` is set.
+Keys come from the OpenID discovery document, are cached in memory, and are
+refetched when an unknown ``kid`` appears (provider rotation).
 """
 from __future__ import annotations
 

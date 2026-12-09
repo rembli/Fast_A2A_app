@@ -292,6 +292,84 @@ Renderer files from `fast_a2a_app/ui/renderers/*.js` are concatenated into the s
 
 ---
 
+## Authentication
+
+### `install_auth(app, *, settings=None)`
+
+Adds Microsoft Entra ID bearer-token protection to a Starlette app. Settings are read from `ENTRA_CLIENT_ID` and `ENTRA_TENANT_ID` (`OIDCSettings.from_env()`), or passed explicitly. When neither is set, auth is off and the app stays open. Setting only one of them raises `ValueError`.
+
+When enabled it:
+
+- adds a gate that requires `Authorization: Bearer <jwt>` on every path except the UI shell, `/health`, `/ready`, and the public agent card (`/.well-known/agent-card.json`). A missing or invalid token gets `401` with a `WWW-Authenticate: Bearer` challenge, unless `anonymous` callers are admitted on the API prefixes. A valid token of a kind the agent does not admit gets `403 {"error": "caller_not_allowed", "accepted": [...]}`.
+- registers `GET /api/auth-config`, which returns `{enabled, clientId, authority, scopes}` for the UI.
+- exposes the caller as `request.state.caller` (a `Caller`) and, for compatibility, `request.state.user`.
+
+It returns the resolved `OIDCSettings`. Pass it to `auth_ui_kwargs` and `build_a2a_app(auth_settings=...)`.
+
+#### Who may call: `A2A_CALLERS`
+
+Comma-separated, any of:
+
+| Kind | The caller presents | Typical use |
+|---|---|---|
+| `anonymous` | nothing | local dev, intranet-only agents (the network is the trust boundary) |
+| `app` | an application token for `<client_id>/.default` (client credentials, managed or workload identity) | service-to-service, bridges, schedulers |
+| `user` | a delegated token for `<client_id>/<A2A_BEARER_USER_SCOPE>` (default `access_as_user`): the chat UI's sign-in, or an on-behalf-of token a service obtained for the user | agents that act on the user's own data |
+
+Default `app,user`. The agent card advertises exactly this set: an `entra-app` client-credentials scheme and/or an `entra-user` authorization-code scheme, one security requirement per scheme (alternatives), plus an empty requirement when `anonymous` is admitted. `A2A_BEARER_FLOW` and `A2A_BEARER_OPTIONAL` are deprecated aliases (`user` → `A2A_CALLERS=user`; `true` → adds `anonymous`).
+
+### `Caller`
+
+Who is calling, as established by the gate. Frozen dataclass:
+
+| Field | Meaning |
+|---|---|
+| `kind` | `anonymous`, `app` or `user` (also `is_anonymous` / `is_app` / `is_user`) |
+| `app_id`, `app_name` | the client that obtained the token (`azp`/`appid`, `app_displayname`): the calling service, or for `user` the service that acts on the user's behalf (the chat SPA itself for a browser sign-in) |
+| `tenant_id` | `tid` |
+| `user_id`, `user_name`, `user_email`, `scopes` | the user behind a delegated token (`oid`, `name`/`preferred_username`, `email`/`preferred_username`/`upn`, `scp`) |
+| `roles` | app roles granted to the caller |
+| `claims` | every verified claim |
+| `token` | the raw bearer, for an on-behalf-of exchange when the agent calls a downstream API as the user |
+| `display` | a short label for logs and prompts, e.g. `Dani Doe (via switch-bridge)` or `anonymous` |
+
+Classification: an application token has no `scp` and its `sub` equals the service principal's `oid` (or carries `idtyp=app`); anything with `scp` or a user profile is a delegated token.
+
+### `get_caller(context)` and `current_caller()`
+
+```python
+from fast_a2a_app import get_caller, current_caller
+
+async def invoke(prompt: str, context: RequestContext) -> str:
+    caller = get_caller(context)              # inside invoke / stream_invoke / prompt_builder
+    if caller.is_user:
+        ...                                   # caller.user_name, caller.user_email, caller.token for OBO
+    elif caller.is_app:
+        ...                                   # caller.app_id: which service is calling
+    ...
+
+def my_tool(...):
+    if not current_caller().is_user:          # anywhere inside the request: tools, helpers, spawned tasks
+        raise PermissionError("needs a signed-in user")
+```
+
+Both return an anonymous `Caller` when auth is off or outside a request. `build_a2a_app` installs a `CallerAwareServerCallContextBuilder` so the gate's caller travels with the A2A call context; `get_caller` reads `context.call_context.state["caller"]`.
+
+### `auth_ui_kwargs(settings=None, *, auth_config_url="/api/auth-config")`
+
+Returns the `build_a2a_ui` kwargs that enable sign-in in the chat UI, or `{}` when auth is off.
+
+```python
+from fast_a2a_app import build_a2a_ui, install_auth, auth_ui_kwargs
+
+SETTINGS = install_auth(app)
+app.mount("/", build_a2a_ui(**auth_ui_kwargs(SETTINGS)))
+```
+
+The browser signs in with MSAL.js (SPA flow, no client secret) and sends the ID token as the bearer. Backend callers that share the login send the same token. The app registration must list the origin root as a **Single-page application** redirect URI.
+
+---
+
 ## Storage
 
 ### `A2ATaskStore` (Protocol)

@@ -17,7 +17,7 @@ The [Agent2Agent (A2A) protocol](https://a2a-protocol.org/) is HTTP for AI agent
 - 💬 **Batteries-included chat UI.** Self-contained browser interface — no build step, no npm. Markdown, tables, maps, clickable suggestions, file uploads, image previews, fullscreen viewer.
 - 🧩 **Typed-artifact widgets you can extend.** Drop a `<TAG>.py` + `<TAG>.js` pair to add a new chat widget; built-ins ship `TABLE`, `PROMPT_SUGGESTIONS`, and `MAP` (Leaflet).
 - 📡 **Real protocol, not a mock.** Streaming SSE, multi-turn history, cross-instance cancel, reload recovery, agent-card discovery — built on `a2a-sdk` 1.0.x.
-- 🔐 **Optional sign-in, one call.** `install_auth(app)` gates the whole app behind OpenID Connect — Microsoft Entra ID by default, any provider via config, no MSAL. The chat UI shows the signed-in user's name. Off by default; on when you supply credentials.
+- 🔐 **Optional Entra sign-in, one call.** `install_auth(app)` adds a bearer-token gate and the chat UI signs users in with MSAL.js (SPA flow, no client secret). `A2A_CALLERS` says who may call: `anonymous`, `app` (managed identity / client credentials) and/or `user` (signed-in or on-behalf-of); the agent card advertises exactly that, and `get_caller(context)` tells your agent which service and which user is calling. Off by default; on when you set `ENTRA_CLIENT_ID` and `ENTRA_TENANT_ID`.
 - 💾 **Pluggable persistence.** In-process `MemoryTaskStore` (default), single-file `SqliteTaskStore` (survives restarts, no server), or `Redis` / `Mongo` / `Postgres` for a horizontally scaled fleet.
 
 ---
@@ -120,7 +120,7 @@ A **Debug** tab in the chat UI surfaces full task state, JSON-RPC request/respon
 
 Every example follows the same two-file layout: `agent.py` owns the `agent_card`, `invoke` / `stream_invoke`, and any tools or prompts; `main.py` is a thin FastAPI composition root that imports them and calls `build_a2a_app`. Keeping the AgentCard next to the agent functions means the agent's metadata, skills, and behaviour live together.
 
-The first three examples (Echo Agent, Echo Multipart, Joke Agent) run on the in-process `MemoryTaskStore` and need no external service. Image Creator and Holiday Planner opt into Redis when `REDIS_URL` is set (and fall back to memory otherwise). Secure Agent uses the single-file `SqliteTaskStore` and adds optional OIDC / Microsoft Entra sign-in — set the `ENTRA_*` (or `OIDC_*`) vars to turn the login gate on, or leave them unset to run open.
+The first three examples (Echo Agent, Echo Multipart, Joke Agent) run on the in-process `MemoryTaskStore` and need no external service. Image Creator and Holiday Planner opt into Redis when `REDIS_URL` is set (and fall back to memory otherwise). Secure Agent uses the single-file `SqliteTaskStore` and adds optional Microsoft Entra sign-in — set `ENTRA_CLIENT_ID` and `ENTRA_TENANT_ID` to turn the login gate on, or leave them unset to run open.
 
 ### Running an example with Poetry
 

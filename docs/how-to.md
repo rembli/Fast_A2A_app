@@ -814,6 +814,46 @@ A third hook, `on_task_recover(task_id, task_store)`, fires when the framework d
 
 ---
 
+## Authentication (Microsoft Entra ID)
+
+Set `ENTRA_CLIENT_ID` and `ENTRA_TENANT_ID` to turn on the login gate. Leave both unset to run open.
+
+```python
+from fast_a2a_app import build_a2a_app, build_a2a_ui, auth_ui_kwargs, install_auth
+
+SETTINGS = install_auth(app)                       # bearer gate + /api/auth-config
+app.mount("/a2a", build_a2a_app(..., auth_settings=SETTINGS))
+app.mount("/", build_a2a_ui(**auth_ui_kwargs(SETTINGS)))
+```
+
+**Entra registration (SPA, no secret):** add a *Single-page application* redirect URI at the app's origin root (`https://<host>/`). Don't create a client secret or a web redirect URI.
+
+**Who may call:** `A2A_CALLERS` lists the admitted caller kinds, any of `anonymous`, `app`, `user` (default `app,user`):
+
+```bash
+A2A_CALLERS=app                  # services only: managed identity / client credentials for <client_id>/.default
+A2A_CALLERS=user                 # signed-in users only (chat UI, or on-behalf-of from another service)
+A2A_CALLERS=anonymous,app,user   # intranet agent: anyone, but identify callers that bring a token
+```
+
+The browser sends the ID token from MSAL (a `user` caller). A service sends an application token minted for `<client_id>/.default` (an `app` caller), or a delegated token it obtained for the user through on-behalf-of (a `user` caller that also carries the service's identity). The audience must equal `ENTRA_CLIENT_ID`; a token for another app counts as no token. The agent card advertises exactly the admitted set so a client can pick the flow. Public paths (UI shell, health, public agent card) need no token; with `anonymous` admitted the API prefixes (`/a2a`, `/api/`, `/uploads`, `/sandbox`) need none either.
+
+**Knowing who called:** `get_caller(context)` inside `invoke` / `stream_invoke` / `prompt_builder`, or `current_caller()` from any tool or helper in the request, returns a `Caller` with `kind`, the calling service (`app_id`, `app_name`, `roles`), the user behind a delegated token (`user_id`, `user_name`, `user_email`, `scopes`) and the raw `token` for an on-behalf-of exchange downstream:
+
+```python
+from fast_a2a_app import get_caller
+
+async def invoke(prompt: str, context: RequestContext) -> str:
+    who = get_caller(context)
+    if who.is_user:
+        prompt = f"The user is {who.user_name} ({who.user_email}). {prompt}"
+    elif who.is_app:
+        log.info("called by service %s", who.app_id)
+    ...
+```
+
+---
+
 ## Choosing a task store
 
 `fast_a2a_app` ships four task-store backends — one module each under [`fast_a2a_app.server.task_stores`](../src/fast_a2a_app/server/task_stores/). Pick by deployment topology:

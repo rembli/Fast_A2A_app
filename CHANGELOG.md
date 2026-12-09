@@ -1,5 +1,108 @@
 # Changelog
 
+## 0.15.0
+
+### Added
+
+- **Caller kinds.** `A2A_CALLERS` names who may call the agent, any combination of
+  `anonymous` (no token), `app` (an application token: client credentials, managed or
+  workload identity) and `user` (a delegated token: the chat UI's sign-in, or an
+  on-behalf-of token another service obtained for the user). Default `app,user`.
+  The gate enforces the set: a valid token of a kind the agent does not admit gets
+  `403 {"error": "caller_not_allowed", "accepted": [...]}`; no token gets `401` with
+  the challenge unless `anonymous` is admitted.
+- **The agent card advertises exactly that set.** One OAuth2 scheme per bearer kind
+  (`entra-app`: client credentials with `<client_id>/.default`; `entra-user`:
+  authorization code with `<client_id>/<A2A_BEARER_USER_SCOPE>`), one security
+  requirement per scheme (alternatives), and an empty requirement when anonymous
+  callers are admitted, so a client can tell "no auth is fine" from "token required".
+- **`Caller`**: who is calling, with the service identity (`app_id`, `app_name`,
+  `tenant_id`, `roles`), the user identity for delegated tokens (`user_id`,
+  `user_name`, `user_email`, `scopes`), every verified claim, and the raw `token`
+  (for on-behalf-of exchanges downstream). An on-behalf-of caller carries both the
+  user and the service that acted for them. Reach it with `get_caller(context)` in
+  `invoke` / `stream_invoke` / `prompt_builder`, `current_caller()` from tools and
+  helpers anywhere inside the request, or `request.state.caller` on any route.
+- `OIDCSettings.callers`, `.accepts_anonymous / .accepts_app / .accepts_user`,
+  `.app_scope`, `.user_scope`; `parse_callers()`; `CALLER_KINDS`.
+
+### Changed
+
+- **The audience is always pinned.** A token minted for another app in the tenant
+  is no longer turned into a profile when anonymous callers are admitted; it is
+  treated as no token. (`BearerValidator(accept_any_audience=...)` still exists but
+  the gate no longer uses it.)
+- The 401 challenge's `scope` is the application scope whenever app callers are
+  admitted, else the delegated scope.
+- `request.state.user` is kept for compatibility and now also set for app callers
+  (`name` = the calling app's name or id, `email` = `None`); it is `None` for anonymous.
+
+### Deprecated
+
+- `A2A_BEARER_FLOW` and `A2A_BEARER_OPTIONAL` (and the `OIDCSettings.bearer_flow` /
+  `bearer_optional` fields). They still work and are folded into `callers`
+  (`A2A_BEARER_FLOW=user` → `user`; `A2A_BEARER_OPTIONAL=true` adds `anonymous`), with
+  a warning at startup. Set `A2A_CALLERS` instead.
+
+### Migration
+
+- Nothing is required. To keep a card that advertised only the `app` flow, set
+  `A2A_CALLERS=app`; with no setting the card now lists `app` and `user` as
+  alternatives. Deployments with `A2A_BEARER_OPTIONAL=true` should switch to
+  `A2A_CALLERS=anonymous,app,user` (or a narrower set) and expect foreign-audience
+  tokens to count as anonymous.
+
+## 0.14.0
+
+### Changed (breaking)
+
+- **Microsoft Entra sign-in moved to the SPA flow, and the bearer token is now
+  the only credential.** The chat UI signs users in with MSAL.js (`PublicClientApplication`,
+  redirect flow, vendored at `ui/vendor/msal-browser.min.js`). The server no longer
+  runs an OIDC login with a client secret. The gate (`RequireAuthMiddleware`) admits a
+  request only with a valid `Authorization: Bearer <jwt>`. The browser sends the
+  Entra **ID token**; a backend caller that shares the login sends the same token, so
+  no browser is needed. The token is validated for signature (JWKS), issuer, audience
+  (= `ENTRA_CLIENT_ID`), and expiry.
+- **`install_auth(app)` is configured only through `ENTRA_CLIENT_ID` and
+  `ENTRA_TENANT_ID`.** Setting only one of them raises at startup. Auth is off when
+  neither is set.
+- **`OIDCSettings` derived fields are read-only.** `enabled`, `authority`,
+  `discovery_url`, and `bearer_audience` are computed from the other fields. Passing
+  them to the constructor raises `TypeError`.
+- **`build_a2a_ui` takes `auth_config_url`** (default `/api/auth-config`), replacing
+  the `login_url`, `logout_url`, `auth_status_url`, and `user_info_url` kwargs.
+  Use `auth_ui_kwargs(settings)` to wire it.
+- **Generic (non-Entra) OIDC providers are no longer supported.** The `OIDC_*`
+  settings and `on_login` hook are removed.
+- The 401 challenge's `scope` now advertises `<client_id>/access_as_user` in user
+  mode. It previously always said `.default`.
+
+### Added
+
+- `GET /api/auth-config` returns `{enabled, clientId, authority, scopes}` so the UI can
+  start MSAL. It returns `{enabled: false}` when auth is off.
+- Bearer-only gate with RFC 6750 `WWW-Authenticate` challenges on 401. An optional mode
+  (`A2A_BEARER_OPTIONAL=true`) admits API prefixes anonymously.
+- The agent card advertises an OAuth2 `entra` security scheme when auth is enabled.
+
+### Removed
+
+- `ENTRA_CLIENT_SECRET`, `SESSION_SECRET`, `OIDC_*`, `A2A_BEARER_AUDIENCE`,
+  `A2A_BEARER_ISSUER`, `on_login`, the `/auth/*` routes, `/api/me`, and the session
+  cookie.
+
+### Migration
+
+1. In the Entra app registration, add a **Single-page application** redirect URI
+   (the app's origin root, `https://<host>/`).
+   Delete the client secret and any web redirect URI. A confidential-client
+   registration fails with `AADSTS50011`.
+2. Remove `ENTRA_CLIENT_SECRET`, `SESSION_SECRET`, `OIDC_*`, and `A2A_BEARER_*` from
+   the environment.
+3. For backend callers, send the same ID or access token as
+   `Authorization: Bearer`. The audience must match `ENTRA_CLIENT_ID`.
+
 ## 0.10.0
 
 ### Changed

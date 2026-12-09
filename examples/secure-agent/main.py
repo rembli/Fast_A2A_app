@@ -6,15 +6,15 @@ Exercises the full secure stack fast_a2a_app ships:
   * **Persistent task store** — ``SqliteTaskStore`` on a single on-disk file
     (``DATA_DIR/tasks.db``). Task state, conversation history, and the
     replayable progress log survive a restart with no external database.
-  * **Generic OIDC sign-in** — ``install_auth`` gates the whole app behind
-    OpenID Connect. Microsoft Entra ID by default; any OIDC provider via the
-    ``OIDC_*`` env vars. No MSAL.
-  * **Signed-in user's name in the UI** — ``auth_ui_kwargs`` wires the
-    header's Sign-in/Sign-out link *and* the name badge (``/api/me``).
+  * **Microsoft Entra sign-in** — ``install_auth`` gates the whole app behind a
+    bearer token. The chat UI signs in with MSAL.js (SPA flow, no client
+    secret); the same token authorizes backend callers.
+  * **Sign-in wiring in the UI** — ``auth_ui_kwargs`` points the UI at
+    ``/api/auth-config`` so it can start the sign-in.
 
 Auth stays **off** locally when no credentials are set, so you can run this
-with just ``az login`` + the Azure OpenAI vars. Add the Entra vars (see the
-README) to see the login gate and name badge switch on.
+with just ``az login`` + the Azure OpenAI vars. Add ``ENTRA_CLIENT_ID`` and
+``ENTRA_TENANT_ID`` (see the README) to switch the login gate on.
 
 Startup also runs ``clean_up_stale_tasks`` so any task left mid-flight by a
 previous process (crash / restart) is settled to a terminal state — only
@@ -69,9 +69,8 @@ async def lifespan(app: FastAPI):
         ),
     )
 
-    # 4) Mount the chat UI. ``auth_ui_kwargs`` returns the login/logout/status
-    #    + user-info URLs when auth is configured, or an empty dict when it
-    #    isn't — so the header shows auth affordances only when they apply.
+    # 4) Mount the chat UI. ``auth_ui_kwargs`` points the UI at /api/auth-config
+    #    when auth is configured, or returns an empty dict when it isn't.
     app.mount("/", build_a2a_ui(**auth_ui_kwargs(SETTINGS)))
 
     try:
@@ -87,11 +86,9 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# Generic OIDC sign-in (Microsoft Entra ID by default). The /auth routes +
-# session cookie are always mounted; the login gate only enforces a login when
-# credentials are configured (ENTRA_* or OIDC_* env vars), so local dev stays
-# open. Wire it before the other middleware/mounts so its session + gate wrap
-# everything. ``SETTINGS.enabled`` tells the UI whether to show auth links.
+# Microsoft Entra sign-in. The bearer gate only enforces a login when
+# ENTRA_CLIENT_ID and ENTRA_TENANT_ID are set, so local dev stays open. Wire it
+# before the other middleware/mounts so the gate wraps everything.
 SETTINGS = install_auth(app)
 
 app.add_middleware(

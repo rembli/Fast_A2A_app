@@ -69,10 +69,14 @@ function resolveUploadApi(raw) {
 }
 const FILE_UPLOAD_API = resolveUploadApi(UI_CONFIG.fileUploadApi);
 const ACCEPTED_FILE_TYPES = (UI_CONFIG.acceptedFileTypes || '').trim();
-const LOGIN_URL       = (UI_CONFIG.loginUrl       || '').trim() || null;
-const LOGOUT_URL      = (UI_CONFIG.logoutUrl      || '').trim() || null;
-const AUTH_STATUS_URL = (UI_CONFIG.authStatusUrl  || '').trim() || null;
-const USER_INFO_URL   = (UI_CONFIG.userInfoUrl    || '').trim() || null;
+const AUTH_CONFIG_URL = (UI_CONFIG.authConfigUrl  || '').trim() || null;
+const AUTH_SCOPES     = ['openid', 'profile'];
+const SIGNIN_STARTED_KEY = 'a2a_signin_started_at';
+const SIGNIN_LOOP_WINDOW_MS = 60000;
+
+// Set by initAuth() when the server reports Entra sign-in is enabled.
+let authClient = null;
+let authAccount = null;
 
 // ── marked setup ─────────────────────────────────────────────────────────────
 marked.use({ breaks: true, gfm: true });
@@ -205,97 +209,37 @@ if (!FILE_UPLOAD_API) {
   // still validates server-side — this is just UX hygiene.
   $fileInput.accept = ACCEPTED_FILE_TYPES;
 }
-restoreTranscript();
-fetchAgentCard().then(maybeAutoHello);
-resumeActiveTaskOnLoad();
-
-// Auth link: rendered as "Sign in" or "Sign out" depending on the
-// authenticated state reported by ``auth_status_url`` (when the host
-// configured it). The framework owns no auth itself — it just probes
-// the endpoint and points the link at LOGIN_URL / LOGOUT_URL.
-//
-// When ``auth_status_url`` is NOT configured we conservatively default
-// to "Sign in" (if LOGIN_URL is set) so an unauthenticated visitor
-// isn't presented with a misleading "Sign out".
-function setAuthLink(authenticated) {
-  const $authLink = document.getElementById('auth-link');
-  if (!$authLink) return;
-  // Replace the node so we drop any prior click handler before re-attaching;
-  // simple .onclick reassignment would also work, but cloneNode avoids any
-  // leaked listener registered via addEventListener in older builds.
-  const $fresh = $authLink.cloneNode(true);
-  $authLink.parentNode.replaceChild($fresh, $authLink);
-
-  if (authenticated && LOGOUT_URL) {
-    $fresh.textContent = 'Sign out';
-    $fresh.href = LOGOUT_URL;
-    $fresh.classList.remove('hidden');
-    // Sign-out wipes every per-tab chat artefact from localStorage before
-    // navigating to LOGOUT_URL. The post-redirect page-boot then runs
-    // ``restoreTranscript()`` → empty → ``maybeAutoHello()`` → ``/hello``,
-    // which (because the cookie was just cleared) 401s and the UI swaps
-    // it for the friendly "this agent requires sign-in" panel.
-    $fresh.addEventListener('click', (event) => {
-      event.preventDefault();
-      wipeBrowserChatState();
-      window.location.href = LOGOUT_URL;
-    });
-  } else if (!authenticated && LOGIN_URL) {
-    $fresh.textContent = 'Sign in';
-    $fresh.href = LOGIN_URL;
-    $fresh.classList.remove('hidden');
-  } else {
-    $fresh.classList.add('hidden');
-  }
+async function boot() {
+  const ready = await initAuth();
+  if (!ready) return;  // redirecting to the Entra sign-in page
+  restoreTranscript();
+  fetchAgentCard().then(maybeAutoHello);
+  resumeActiveTaskOnLoad();
 }
 
-// Wipe every per-tab chat artefact from localStorage AND the in-memory
-// state machine. Used by the Sign-out click handler (caller navigates
-// away immediately after, so we don't bother assigning a fresh contextId
-// — the post-redirect page boot generates one on its own). Leaving
-// localStorage empty is what makes ``loadTranscript()`` come back empty
-// on next boot, which is the only condition ``maybeAutoHello`` checks.
-function wipeBrowserChatState() {
-  try {
-    clearActiveTask();
-    clearPendingFiles();
-    fullscreenImages = [];
-    fullscreenIndex = -1;
-    suggestionsByTaskId.clear();
-    if (fullscreenOpen) closeFullscreen();
+// ── Auth (Entra ID, SPA flow) ────────────────────────────────────────────────
+// The server publishes the sign-in settings at AUTH_CONFIG_URL. When Entra is
+// enabled, MSAL.js signs the user in with a redirect, and every request to the
+// agent carries the ID token as ``Authorization: Bearer``. The server validates
+// that token. When auth is disabled none of this runs.
 
-    // Sweep the contextId pointer, the active-task pointer, and every
-    // ``a2a_transcript:<cid>`` shard (including ones orphaned by earlier
-    // "+ New chat" clicks).
-    const wipe = [];
-    for (let i = 0; i < localStorage.length; i++) {
-      const key = localStorage.key(i);
-      if (!key) continue;
-      if (
-        key === CID_STORAGE_KEY ||
-        key === ACTIVE_TASK_KEY ||
-        key.startsWith(`${TRANSCRIPT_KEY}:`)
-      ) {
-        wipe.push(key);
-      }
-    }
-    wipe.forEach((key) => localStorage.removeItem(key));
-  } catch (err) {
-    console.warn('[a2a] chat-state wipe failed:', err);
-  }
+function loadScript(src) {
+  return new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = src;
+    s.onload = resolve;
+    s.onerror = () => reject(new Error(`Failed to load ${src}`));
+    document.head.appendChild(s);
+  });
 }
 
-// Show (or hide) the signed-in user's name in the header, just left of the
-// Sign-out link. The name is styled with the UI's own muted header classes so
-// it reads as native. Driven by ``user_info_url`` (see build_a2a_ui); when the
-// host doesn't configure it, or nobody is signed in, the badge stays hidden.
-function setUserName(user) {
+function setUserName(account) {
   const $el = document.getElementById('user-name');
   if (!$el) return;
-  const name = user && (user.name || user.email);
+  const name = account && (account.name || account.username);
   if (name) {
     $el.textContent = name;
-    $el.title = (user && user.email) || '';
+    $el.title = (account && account.username) || '';
     $el.classList.remove('hidden');
   } else {
     $el.textContent = '';
@@ -304,49 +248,135 @@ function setUserName(user) {
   }
 }
 
-async function refreshUserName() {
-  if (!USER_INFO_URL) return;
+// Start the redirect sign-in. Returns false (and does not redirect) if the last
+// attempt was under a minute ago, which means sign-in is looping. Otherwise
+// the page navigates away and the returned promise is never awaited past this.
+async function startSignIn() {
+  const last = Number(sessionStorage.getItem(SIGNIN_STARTED_KEY) || 0);
+  if (Date.now() - last < SIGNIN_LOOP_WINDOW_MS) {
+    console.error('[auth] sign-in loop detected; not redirecting again');
+    return false;
+  }
+  sessionStorage.setItem(SIGNIN_STARTED_KEY, String(Date.now()));
+  await authClient.loginRedirect({ scopes: AUTH_SCOPES, redirectUri: window.location.origin + '/' });
+  return true;
+}
+
+// Resolve the MSAL account and set up the header. Returns true when the page
+// can continue booting; false when a sign-in redirect is in progress.
+async function initAuth() {
+  if (!AUTH_CONFIG_URL) return true;
+  let cfg;
   try {
-    const resp = await fetch(USER_INFO_URL, { credentials: 'same-origin' });
-    if (!resp.ok) { setUserName(null); return; }
-    const data = await resp.json();
-    setUserName(data && data.user);
+    const resp = await fetch(AUTH_CONFIG_URL, { credentials: 'same-origin' });
+    cfg = resp.ok ? await resp.json() : { enabled: false };
   } catch (err) {
-    console.warn('[a2a] user-info fetch failed:', err);
-    setUserName(null);
+    console.warn('[auth] auth-config fetch failed:', err);
+    cfg = { enabled: false };
+  }
+  if (!cfg.enabled) return true;
+
+  await loadScript('vendor/msal-browser.min.js');
+  authClient = new msal.PublicClientApplication({
+    auth: {
+      clientId: cfg.clientId,
+      authority: cfg.authority,
+      redirectUri: window.location.origin + '/',
+    },
+    cache: { cacheLocation: 'sessionStorage' },
+  });
+  await authClient.initialize();
+
+  let redirected = null;
+  try {
+    redirected = await authClient.handleRedirectPromise();
+  } catch (err) {
+    console.error('[auth] sign-in redirect failed:', err);
+  }
+  authAccount = redirected?.account
+    ?? authClient.getActiveAccount()
+    ?? authClient.getAllAccounts()[0]
+    ?? null;
+
+  if (!authAccount) {
+    // Clear a stale interaction marker that can otherwise block the redirect.
+    sessionStorage.removeItem('msal.interaction.status');
+    if (await startSignIn()) return false;
+    errorMsg('Sign-in did not complete. Reload the page to try again.');
+    return false;
+  }
+  authClient.setActiveAccount(authAccount);
+  sessionStorage.removeItem(SIGNIN_STARTED_KEY);
+  setUserName(authAccount);
+  return true;
+}
+
+// Fetch with the signed-in user's ID token. Without MSAL (auth disabled) this is
+// a plain fetch. A failed silent token request is reported as a sign-in
+// requirement so the caller can redirect.
+async function authFetch(url, init = {}) {
+  if (!authClient || !authAccount) return fetch(url, init);
+  let token;
+  try {
+    const result = await authClient.acquireTokenSilent({ scopes: AUTH_SCOPES, account: authAccount });
+    token = result.idToken;
+  } catch (err) {
+    console.warn('[auth] silent token acquisition failed:', err);
+    throw new SignInRequiredError();
+  }
+  return fetch(url, {
+    ...init,
+    headers: { ...(init.headers || {}), Authorization: `Bearer ${token}` },
+  });
+}
+
+// Same-origin artifact URLs (served by the agent) need the bearer, so they are
+// fetched and shown as blob: URLs. External and data: URLs pass through.
+function needsAuthFetch(url) {
+  if (!authClient || !url) return false;
+  try {
+    return new URL(url, window.location.href).origin === window.location.origin;
+  } catch {
+    return false;
   }
 }
 
-async function refreshAuthLink() {
-  if (!AUTH_STATUS_URL) {
-    // No probe endpoint — default to "Sign in" so users can get authed,
-    // never to "Sign out" when we can't confirm a session exists.
-    setAuthLink(false);
+async function fetchAssetBlobUrl(url) {
+  const resp = await authFetch(url);
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+  return URL.createObjectURL(await resp.blob());
+}
+
+// Set an element's src (img/iframe), authenticated when required.
+function setAssetSrc(el, url) {
+  if (!needsAuthFetch(url)) {
+    el.src = url;
     return;
   }
-  try {
-    const resp = await fetch(AUTH_STATUS_URL, { credentials: 'same-origin' });
-    if (!resp.ok) {
-      setAuthLink(false);
-      return;
-    }
-    const data = await resp.json();
-    setAuthLink(Boolean(data?.authenticated));
-  } catch (err) {
-    console.warn('[a2a] auth-status probe failed:', err);
-    setAuthLink(false);
-  }
+  fetchAssetBlobUrl(url)
+    .then((blobUrl) => { el.src = blobUrl; })
+    .catch((err) => console.warn('[a2a] asset fetch failed:', err));
 }
 
-refreshAuthLink();
-refreshUserName();
+// Open an artifact in a new tab. A blank tab is opened first so the popup
+// blocker still treats the click as user-initiated.
+function openAsset(url) {
+  if (!needsAuthFetch(url)) {
+    window.open(url, '_blank');
+    return;
+  }
+  const win = window.open('', '_blank');
+  fetchAssetBlobUrl(url)
+    .then((blobUrl) => { if (win) win.location.href = blobUrl; })
+    .catch((err) => {
+      if (win) win.close();
+      console.warn('[a2a] asset open failed:', err);
+    });
+}
 
 // ── Auth (401) handling ──────────────────────────────────────────────────────
-// The framework owns no auth itself — but a host app may sit a 401 gate in
-// front of /a2a/. When that fires we convert the generic "HTTP 401" thrown
-// by the fetch sites into a typed error the outer turn-runner recognises
-// and renders as a friendly "this agent requires sign-in" panel with a CTA
-// link to LOGIN_URL (when configured).
+// A 401 from the agent means the token was missing or rejected. The UI
+// signs the user in again, and shows a notice if that redirect loops.
 class SignInRequiredError extends Error {
   constructor() {
     super('Sign-in required');
@@ -359,32 +389,13 @@ function throwIfUnauthorized(response) {
 }
 
 function renderSignInRequired() {
-  // Session has expired or never existed — make the header link reflect
-  // that immediately rather than waiting for the next probe, and drop any
-  // stale user-name badge.
-  setAuthLink(false);
-  setUserName(null);
-  // One bubble explaining the gate + a sign-in CTA when the host
-  // supplied login_url. We don't auto-redirect — that would clobber
-  // any user state on the page (typed input, scroll position).
   const wrap = el('div', 'flex justify-start');
   const inner = el(
     'div',
     'bg-amber-50 border border-amber-200 rounded-2xl rounded-tl-sm ' +
-    'px-4 py-3 shadow-sm text-sm text-amber-900 max-w-md flex flex-col gap-3',
+    'px-4 py-3 shadow-sm text-sm text-amber-900 max-w-md',
   );
-  const msg = el('div', '');
-  msg.textContent = 'This agent requires you to sign in before it can respond.';
-  inner.appendChild(msg);
-  if (LOGIN_URL) {
-    const cta = document.createElement('a');
-    cta.href = LOGIN_URL;
-    cta.textContent = 'Sign in';
-    cta.className =
-      'self-start bg-amber-600 hover:bg-amber-700 text-white text-xs ' +
-      'font-medium px-3 py-1.5 rounded-md transition no-underline';
-    inner.appendChild(cta);
-  }
+  inner.textContent = 'Sign-in did not complete. Reload the page to try again.';
   wrap.appendChild(inner);
   $msgs.appendChild(wrap);
   scrollEnd();
@@ -465,13 +476,8 @@ document.addEventListener('keydown', e => {
   else if (e.key === 'ArrowRight') navFullscreen(+1);
 });
 
-// Auto-send /hello whenever the restored transcript is empty. This covers
-// every "fresh surface" case identically — first ever visit, a "+ New chat"
-// reset, a post-sign-out wipe, or a sign-in to a brand new browser — and
-// avoids special-case URL markers between server and client. The host's
-// auth routes don't need to set any flag; they just clear the cookie (and
-// the sign-out click handler wipes localStorage so the transcript IS empty
-// on the next boot).
+// Auto-send /hello whenever the restored transcript is empty, including first
+// visits and "+ New chat" resets.
 async function maybeAutoHello() {
   if (busy) return;
   if (loadTranscript().length > 0) return;
@@ -510,7 +516,7 @@ async function runTurn(parts, thinkEl) {
     if (err.name === 'UserStop') {
       sysMsg('Task stopped.');
     } else if (err.name === 'SignInRequired') {
-      renderSignInRequired();
+      if (!authClient || !(await startSignIn())) renderSignInRequired();
     } else {
       console.error('[a2a] turn failed:', err);
       errorMsg(err.message || String(err));
@@ -519,6 +525,7 @@ async function runTurn(parts, thinkEl) {
     setBusy(false);
     userStopped = false;
     streamController = null;
+    if (!fullscreenBusy) focusComposer();
   }
 }
 
@@ -550,7 +557,7 @@ async function sendTaskCancel(taskId) {
     params: { id: taskId },
   };
   logWire('out', body.method, body);
-  await fetch(A2A_URL, {
+  await authFetch(A2A_URL, {
     method: 'POST',
     headers: A2A_HEADERS,
     body: JSON.stringify(body),
@@ -597,7 +604,7 @@ async function sendAndStream(parts, thinkEl) {
   };
   armIdleTimeout();
 
-  const sendResp = await fetch(A2A_URL, {
+  const sendResp = await authFetch(A2A_URL, {
     method: 'POST',
     headers: { ...A2A_HEADERS, 'Accept': 'text/event-stream' },
     body: JSON.stringify(sendBody),
@@ -658,7 +665,7 @@ async function sendNonStreaming(parts, thinkEl) {
   };
   logWire('out', body.method, body);
 
-  const response = await fetch(A2A_URL, {
+  const response = await authFetch(A2A_URL, {
     method: 'POST',
     headers: A2A_HEADERS,
     body: JSON.stringify(body),
@@ -940,7 +947,7 @@ async function resubscribeTaskStream(streamState, thinkEl, options = {}) {
   armIdleTimeout();
 
   try {
-    const response = await fetch(A2A_URL, {
+    const response = await authFetch(A2A_URL, {
       method: 'POST',
       headers: { ...A2A_HEADERS, 'Accept': 'text/event-stream' },
       body: JSON.stringify(resumeBody),
@@ -1012,7 +1019,7 @@ async function fetchTask(taskId) {
     params: { id: taskId },
   };
   logWire('out', body.method, body);
-  const response = await fetch(A2A_URL, {
+  const response = await authFetch(A2A_URL, {
     method: 'POST',
     headers: A2A_HEADERS,
     body: JSON.stringify(body),
@@ -1103,6 +1110,7 @@ async function resumeActiveTaskOnLoad() {
     errorMsg(err.message || String(err));
   } finally {
     setBusy(false);
+    focusComposer();
   }
 }
 
@@ -1651,7 +1659,7 @@ function renderFullscreenImage() {
     $fsPrev.disabled = $fsNext.disabled = true;
     return;
   }
-  $fsImg.src = item.url || `data:${item.mediaType};base64,${item.raw}`;
+  setAssetSrc($fsImg, item.url || `data:${item.mediaType};base64,${item.raw}`);
   $fsImg.alt = item.filename || 'image';
   $fsCounter.textContent = `${fullscreenIndex + 1} / ${fullscreenImages.length}`;
   $fsPrev.disabled = fullscreenIndex === 0;
@@ -1793,6 +1801,7 @@ async function handleFullscreenSend() {
       // Text-only response (or error) — return to the chat so the user sees it.
       closeFullscreen();
     }
+    focusComposer();
   }
 }
 
@@ -1812,7 +1821,7 @@ async function uploadImageFile(file) {
   }
   const fd = new FormData();
   fd.append('file', file, file.name);
-  const resp = await fetch(FILE_UPLOAD_API, { method: 'POST', body: fd });
+  const resp = await authFetch(FILE_UPLOAD_API, { method: 'POST', body: fd });
   if (!resp.ok) {
     let detail = '';
     try { detail = (await resp.json()).detail || ''; } catch { /* ignore */ }
@@ -2052,7 +2061,7 @@ function renderFilePartEl(raw, url, filename, mediaType, taskId = null) {
   if ((mediaType || '').startsWith('image/') && (raw !== undefined || url)) {
     const imgWrap = el('div', 'bg-slate-50 flex items-center justify-center');
     const img = el('img', 'max-w-full max-h-96 object-contain cursor-zoom-in');
-    img.src = url || `data:${mediaType};base64,${raw}`;
+    setAssetSrc(img, url || `data:${mediaType};base64,${raw}`);
     img.alt = filename || 'image';
     const idx = trackImagePart({ raw, url, filename, mediaType, taskId });
     if (idx >= 0) {
@@ -2098,7 +2107,7 @@ function renderFilePartEl(raw, url, filename, mediaType, taskId = null) {
         document.body.removeChild(a);
         setTimeout(() => URL.revokeObjectURL(objUrl), 10000);
       } else {
-        window.open(url, '_blank');
+        openAsset(url);
       }
     });
     inner.appendChild(btn);
@@ -2152,8 +2161,8 @@ function attachmentTile(file, { sizeClass, onImageClick, showName }) {
   if (isImage) {
     const img = el('img', 'w-full h-full object-cover' +
       (onImageClick ? ' cursor-zoom-in' : ''));
-    img.src = file.url
-      || (file.base64 ? `data:${file.mediaType};base64,${file.base64}` : '');
+    setAssetSrc(img, file.url
+      || (file.base64 ? `data:${file.mediaType};base64,${file.base64}` : ''));
     img.alt = file.name;
     if (onImageClick) img.addEventListener('click', onImageClick);
     wrap.appendChild(img);
@@ -2221,6 +2230,9 @@ function genUUID() {
 
 function persist(id) { localStorage.setItem(CID_STORAGE_KEY, id); }
 function refreshCid() { $cid.textContent = contextId; }
+function focusComposer() {
+  (fullscreenOpen ? $fsInput : $input).focus();
+}
 // Single source of truth for "is a turn in flight?". Disables every input
 // surface (main composer + fullscreen composer) so the user can't queue a
 // new prompt while one is still running, regardless of where they sent
@@ -2263,3 +2275,5 @@ function esc(s) {
     .replace(/&/g, '&amp;').replace(/</g, '&lt;')
     .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
+
+boot();

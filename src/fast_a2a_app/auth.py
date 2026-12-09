@@ -1,98 +1,101 @@
 """
-auth.py — Generic OpenID Connect sign-in for a fast_a2a_app FastAPI app
+auth.py — Microsoft Entra ID single sign-on (SPA) for a fast_a2a_app FastAPI app
 
-A drop-in login layer that secures the whole app (the A2A server, the chat
-UI, and your own routes) behind an OpenID Connect provider. It is
-**provider-agnostic** — it speaks standard OIDC authorization-code flow via
-``authlib`` and discovers everything from the provider's
-``.well-known/openid-configuration`` document, so it works with Microsoft
-Entra ID (the default), Google, Okta, Keycloak, Auth0, and anything else
-that implements OIDC. No MSAL, no provider SDKs.
+The browser signs the user in with MSAL.js (single-page-application flow, no
+client secret) and sends the signed-in user's **ID token** as
+``Authorization: Bearer`` on every call to the A2A server and the other API
+routes. This module validates that token on the server: RS256 signature
+against the Entra JWKS, issuer, audience (= the app's client id), and expiry.
+
+Service-to-service callers go through the same gate with an access token
+minted for ``<client id>/.default`` (client-credentials flow: a managed or
+workload identity, or a client secret), or with a delegated token obtained
+on behalf of a signed-in user (authorization-code or on-behalf-of flow).
+
+WHO MAY CALL
+------------
+``A2A_CALLERS`` names the kinds of caller the agent admits, any combination of:
+
+    anonymous   no token at all (intranet-only agents, local dev)
+    app         an application token: the caller is a service acting as itself
+    user        a delegated token: the caller acts for a signed-in user (the chat
+                UI's ID token, or an on-behalf-of token minted by another service)
+
+The agent card advertises exactly that set, so a remote client can pick the right
+flow, and the gate turns every admitted request into a :class:`Caller` the agent
+can read: ``get_caller(context)`` inside ``invoke`` / ``stream_invoke`` /
+``prompt_builder``, ``current_caller()`` from anywhere in the request (tools,
+helpers), or ``request.state.caller`` on any route. A ``user`` caller that came
+through on-behalf-of carries both the user's identity and the service's.
 
 ONE CALL
 --------
 ::
 
-    from fast_a2a_app.auth import install_auth
+    from fast_a2a_app.auth import install_auth, auth_ui_kwargs
 
     app = FastAPI(lifespan=lifespan)
-    install_auth(app)          # reads config from the environment
-
-Then hand the UI the auth URLs so its header shows a Sign-in / Sign-out
-link and the signed-in user's name::
-
-    from fast_a2a_app.auth import auth_ui_kwargs
-
-    app.mount("/", build_a2a_ui(..., **auth_ui_kwargs()))
+    settings = install_auth(app)          # reads config from the environment
+    app.mount("/", build_a2a_ui(..., **auth_ui_kwargs(settings)))
 
 CONFIGURATION (environment variables)
 -------------------------------------
-Microsoft Entra ID (the default — set these three and you're done)::
+::
 
-    ENTRA_CLIENT_ID
-    ENTRA_CLIENT_SECRET
-    ENTRA_TENANT_ID
+    ENTRA_CLIENT_ID          # app registration (client) id of the SPA
+    ENTRA_TENANT_ID          # directory (tenant) id
+    A2A_CALLERS              # optional: comma list of anonymous | app | user; default "app,user"
+    A2A_BEARER_USER_SCOPE    # optional: delegated scope name, default "access_as_user"
+    A2A_BEARER_FLOW          # deprecated: "app" or "user" → A2A_CALLERS with that one kind
+    A2A_BEARER_OPTIONAL      # deprecated: "true" → adds anonymous to A2A_CALLERS
 
-Any other OIDC provider (generic)::
+Sign-in turns **on** only when ``ENTRA_CLIENT_ID`` and ``ENTRA_TENANT_ID`` are
+set. When they're absent — the normal local-dev case — the app runs open and
+no auth UI is shown. Setting only one of the two is an error.
 
-    OIDC_CLIENT_ID
-    OIDC_CLIENT_SECRET
-    OIDC_ISSUER            # e.g. https://accounts.google.com
-    #   or OIDC_DISCOVERY_URL for a non-standard metadata path
-    OIDC_SCOPES            # optional, default "openid profile email"
+APP REGISTRATION
+----------------
+Register the app's origin (``https://<app-host>/``) as a **Single-page
+application** redirect URI. Do not create a client secret; the SPA never uses one.
 
-Optional for either::
-
-    OIDC_REDIRECT_URI      # override the auto-derived https://<host>/auth/callback
-    SESSION_SECRET         # cookie-signing key (falls back to the client secret)
-
-Auth turns **on** only when a client id + secret + issuer can be resolved
-from the environment (all three Entra vars, or the generic OIDC trio).
-When they're absent — the normal local-dev case — the app runs completely
-open: the ``/auth/*`` routes and session cookie are still mounted (so the
-UI's Sign-in link works the moment you add credentials) but no route is
-gated.
-
-SSE NOTE
---------
-The login gate is a **pure ASGI middleware**, not a ``BaseHTTPMiddleware``:
-the latter buffers responses, which would break the A2A SSE stream on
-``/a2a``. The gate only short-circuits *unauthenticated* requests;
-authenticated ones pass straight through, so streaming is untouched.
-
-REDIRECT URI
-------------
-OIDC providers only redirect back to pre-registered URLs. This app's
-callback is ``https://<app-host>/auth/callback`` (derived from the request
-host; ingress terminates TLS so the public scheme is always ``https``).
-Register that exact URI on your app registration, or set
-``OIDC_REDIRECT_URI`` to pin it.
+GATE
+----
+The gate is a **pure ASGI middleware**, not a ``BaseHTTPMiddleware``: the
+latter buffers responses, which would break the A2A SSE stream on ``/a2a``.
+Every request needs a valid bearer token except the public paths (health
+probes, the auth config, the UI shell and its assets, and the agent card), and
+the API prefixes when ``anonymous`` is an admitted caller kind. The verified
+caller is available as ``request.state.caller`` (a :class:`Caller`) and, for
+compatibility, ``request.state.user`` (a plain dict).
 """
 from __future__ import annotations
 
 import logging
 import os
-import secrets
+from contextvars import ContextVar
 from dataclasses import dataclass, field
+from typing import Any, Mapping
 
 from a2a.utils.constants import AGENT_CARD_WELL_KNOWN_PATH
-from authlib.integrations.starlette_client import OAuth
-from fastapi import APIRouter, FastAPI, HTTPException, Request
-from starlette.responses import RedirectResponse, Response
+from fastapi import FastAPI
+from starlette.responses import Response
 
 log = logging.getLogger(__name__)
 
-# The internal name authlib registers the OIDC client under.
-_CLIENT_NAME = "oidc"
+_ENTRA_LOGIN_HOST = "https://login.microsoftonline.com"
+# Scopes the SPA requests. Requesting only OpenID scopes makes Entra return an
+# ID token, which is the bearer the gate accepts.
+_LOGIN_SCOPES = ["openid", "profile"]
 
-# Reachable without a session: health probes, the login handshake, and the
-# UI's auth-status probe (which must answer for unauthenticated callers too).
-_DEFAULT_PUBLIC_PATHS = {
-    "/health", "/ready",
-    "/auth/login", "/auth/callback", "/auth/logout", "/auth/status",
-}
-# Non-browser surfaces answer unauthenticated requests with a bare 401 (rather
-# than an HTML login redirect a programmatic / SSE client can't follow).
+# Reachable without a bearer token: health probes, the auth config the SPA reads
+# before it can sign anyone in, and the UI shell and its assets (the browser must
+# load them to start the sign-in).
+_DEFAULT_PUBLIC_PATHS = frozenset({
+    "/health", "/ready", "/api/auth-config",
+    "/", "/app.js", "/styles.css", "/a2a-ui.png", "/vendor/msal-browser.min.js",
+})
+# Surfaces that are only reached through the API. In optional (open) mode these
+# are admitted anonymously.
 _DEFAULT_API_PREFIXES = ("/a2a", "/api/", "/uploads", "/sandbox")
 # The A2A agent card is a discovery document the spec serves unauthenticated at
 # ``<base>/.well-known/agent-card.json`` (suffix owned by the a2a-sdk). Matched
@@ -100,22 +103,179 @@ _DEFAULT_API_PREFIXES = ("/a2a", "/api/", "/uploads", "/sandbox")
 _AGENT_CARD_SUFFIX = AGENT_CARD_WELL_KNOWN_PATH
 
 
+CALLER_KINDS = ("anonymous", "app", "user")
+_DEFAULT_CALLERS = frozenset({"app", "user"})
+
+
+@dataclass(frozen=True)
+class Caller:
+    """Who is calling the agent, as established by the bearer gate.
+
+    ``kind`` is one of :data:`CALLER_KINDS`:
+
+    * ``anonymous`` — no (valid) token; admitted because the agent allows it.
+    * ``app`` — an application token (client credentials, managed or workload
+      identity). ``app_id`` is the calling service's client id.
+    * ``user`` — a delegated token: the chat UI's ID token, or an access token a
+      service obtained for the user (authorization-code or on-behalf-of flow).
+      ``user_*`` describe the user; ``app_id`` is the client that obtained the
+      token (the chat SPA itself, or the service acting on the user's behalf).
+
+    ``token`` is the raw bearer, so an agent that must call a downstream API on
+    the user's behalf can exchange it (on-behalf-of) without re-reading headers.
+    ``claims`` holds every verified claim for anything not surfaced here.
+    """
+
+    kind: str = "anonymous"
+    app_id: str | None = None          # azp / appid: the client that obtained the token
+    app_name: str | None = None        # app_displayname, when the registration emits it
+    tenant_id: str | None = None       # tid
+    user_id: str | None = None         # oid of the user (user kind only)
+    user_name: str | None = None       # name, else preferred_username
+    user_email: str | None = None      # preferred_username / email / upn
+    scopes: tuple[str, ...] = ()       # scp, split (user kind)
+    roles: tuple[str, ...] = ()        # roles (app roles granted to the caller)
+    claims: Mapping[str, Any] = field(default_factory=dict, repr=False, compare=False)
+    token: str | None = field(default=None, repr=False, compare=False)
+
+    @property
+    def is_anonymous(self) -> bool:
+        return self.kind == "anonymous"
+
+    @property
+    def is_app(self) -> bool:
+        return self.kind == "app"
+
+    @property
+    def is_user(self) -> bool:
+        return self.kind == "user"
+
+    @property
+    def display(self) -> str:
+        """A short label for logs and prompts: the user, the app, or ``anonymous``."""
+        if self.kind == "user":
+            who = self.user_name or self.user_email or self.user_id or "user"
+            return f"{who} (via {self.app_name or self.app_id})" if self.app_id else who
+        if self.kind == "app":
+            return self.app_name or self.app_id or "app"
+        return "anonymous"
+
+    @classmethod
+    def anonymous(cls) -> "Caller":
+        return cls()
+
+    @classmethod
+    def from_claims(cls, claims: Mapping[str, Any], token: str | None = None) -> "Caller":
+        """Classify verified Entra claims into an ``app`` or ``user`` caller.
+
+        An application token (client credentials) carries no ``scp`` and its
+        ``sub`` is the service principal's ``oid`` (Entra also sets ``idtyp=app``
+        when that optional claim is configured). Anything with ``scp``, or with a
+        user profile, is a delegated token for a user.
+        """
+        scp = str(claims.get("scp") or "").split()
+        roles = claims.get("roles") or ()
+        if isinstance(roles, str):
+            roles = (roles,)
+        has_profile = any(claims.get(k) for k in ("preferred_username", "upn", "email", "name"))
+        is_app = (
+            claims.get("idtyp") == "app"
+            or (not scp and claims.get("oid") and claims.get("sub") == claims.get("oid"))
+            or (not scp and bool(roles) and not has_profile)
+        )
+        app_id = claims.get("azp") or claims.get("appid")
+        common = dict(
+            app_id=app_id, app_name=claims.get("app_displayname"), tenant_id=claims.get("tid"),
+            roles=tuple(roles), claims=dict(claims), token=token,
+        )
+        if is_app:
+            return cls(kind="app", **common)
+        return cls(
+            kind="user",
+            user_id=claims.get("oid") or claims.get("sub"),
+            user_name=claims.get("name") or claims.get("preferred_username"),
+            user_email=claims.get("email") or claims.get("preferred_username") or claims.get("upn"),
+            scopes=tuple(scp),
+            **common,
+        )
+
+    def as_user_dict(self) -> dict | None:
+        """The pre-0.15 ``request.state.user`` shape (``None`` for anonymous)."""
+        if self.kind == "user":
+            return {"sub": self.user_id, "name": self.user_name, "email": self.user_email}
+        if self.kind == "app":
+            return {"sub": self.claims.get("oid") or self.claims.get("sub"), "name": self.app_name or self.app_id, "email": None}
+        return None
+
+
+_current_caller: ContextVar[Caller | None] = ContextVar("fast_a2a_app.current_caller", default=None)
+
+
+def current_caller() -> Caller:
+    """The :class:`Caller` of the request being executed, or an anonymous one outside a request.
+
+    Set by the executor for the duration of ``execute()``; tools, helpers and any
+    task spawned inside the request inherit it (ContextVar semantics), so no
+    plumbing is needed::
+
+        def my_tool(...):
+            if not current_caller().is_user:
+                raise PermissionError("needs a signed-in user")
+    """
+    return _current_caller.get() or Caller.anonymous()
+
+
+def get_caller(context) -> Caller:
+    """The :class:`Caller` behind an A2A ``RequestContext`` (``invoke``, ``stream_invoke``, ``prompt_builder``).
+
+    Reads what the gate stored on the server call context; anonymous when the
+    gate is not installed (auth off) or the request carried no admitted token.
+    """
+    call_context = getattr(context, "call_context", None)
+    state = getattr(call_context, "state", None) or {}
+    caller = state.get("caller") if hasattr(state, "get") else None
+    return caller if isinstance(caller, Caller) else Caller.anonymous()
+
+
+def parse_callers(value: str | None, *, flow: str | None = None, optional: bool = False) -> frozenset[str]:
+    """Resolve the admitted caller kinds from ``A2A_CALLERS`` (with the deprecated
+    ``A2A_BEARER_FLOW`` / ``A2A_BEARER_OPTIONAL`` as fallbacks).
+
+    Raises ``ValueError`` on an unknown kind.
+    """
+    kinds: set[str] = set()
+    if value and value.strip():
+        for raw in value.split(","):
+            k = raw.strip().lower()
+            if not k:
+                continue
+            if k not in CALLER_KINDS:
+                raise ValueError(f"A2A_CALLERS: unknown caller kind {k!r}; use any of {', '.join(CALLER_KINDS)}")
+            kinds.add(k)
+    else:
+        if flow:
+            f = flow.strip().lower()
+            if f not in ("app", "user"):
+                raise ValueError(f"A2A_BEARER_FLOW must be 'app' or 'user', not {flow!r}")
+            kinds.add(f)
+        else:
+            kinds |= _DEFAULT_CALLERS
+        if optional:
+            kinds.add("anonymous")
+    return frozenset(kinds)
+
+
 @dataclass(frozen=True)
 class OIDCSettings:
-    """Resolved OpenID Connect configuration.
+    """Resolved Entra ID configuration for the SPA sign-in and the bearer gate.
 
-    Build one with :meth:`from_env` (the common path) or construct it
-    directly to configure auth in code. ``enabled`` is ``True`` only when a
-    client id, secret, and a discovery URL are all present.
+    Build one with :meth:`from_env` (the common path) or construct it directly.
+    ``enabled`` is ``True`` only when both a client id and a tenant id are set.
     """
 
     client_id: str | None = None
-    client_secret: str | None = None
-    discovery_url: str | None = None
-    scopes: str = "openid profile email"
-    redirect_uri: str | None = None
-    session_secret: str | None = None
-    public_paths: frozenset[str] = field(default_factory=lambda: frozenset(_DEFAULT_PUBLIC_PATHS))
+    tenant_id: str | None = None
+    public_paths: frozenset[str] = field(default_factory=lambda: _DEFAULT_PUBLIC_PATHS)
     api_prefixes: tuple[str, ...] = _DEFAULT_API_PREFIXES
     # The A2A agent card is a discovery document; by spec it's served
     # unauthenticated at ``<base>/.well-known/agent-card.json`` so anonymous
@@ -123,88 +283,88 @@ class OIDCSettings:
     # authenticated extended card stays behind the gate). Set False to gate the
     # card behind the same login as the rest of the API (internal-only agents).
     public_agent_card: bool = True
-    # When set, the gate also accepts an Authorization: Bearer access token whose
-    # ``aud`` equals this value (verified against the provider JWKS/issuer), so
-    # service-to-service callers can authenticate without a browser session. The
-    # expected issuer is read from the discovery metadata unless overridden.
-    bearer_audience: str | None = None
-    bearer_issuer: str | None = None
-    # How callers should obtain the bearer, advertised on the agent card so a
-    # client knows which Entra flow to use:
-    #   "app"  (default) — the caller is a backend acting as itself; it mints an
-    #                      application token for ``<audience>/.default`` via client
-    #                      credentials (or a workload identity).
-    #   "user" — the agent acts on behalf of the signed-in user; the caller needs
-    #            a DELEGATED token for ``<audience>/access_as_user`` (the agent
-    #            must Expose that scope). Advertised as an authorization_code flow.
-    # Set it to "user" only for agents that read the user's own data (e.g. a
-    # calendar/mail agent). From A2A_BEARER_FLOW / OIDC_BEARER_FLOW.
-    bearer_flow: str = "app"
-    # The delegated scope name the agent exposes (used when bearer_flow="user").
+    # Which kinds of caller the agent admits (see :data:`CALLER_KINDS`), from
+    # A2A_CALLERS. Empty means "derive": the deprecated ``bearer_flow`` /
+    # ``bearer_optional`` below, else the default ``{app, user}``.
+    #   app  — a service acting as itself: an application token for
+    #          ``<client_id>/.default`` (client credentials, managed/workload identity).
+    #   user — a delegated token for ``<client_id>/<bearer_user_scope>`` (the chat
+    #          UI's sign-in, or on-behalf-of from another service). The agent must
+    #          Expose that scope. For agents that act on the user's own data.
+    #   anonymous — no token. Only where the network is the trust boundary.
+    # The agent card advertises exactly this set; the gate enforces it.
+    callers: frozenset[str] = frozenset()
+    # Deprecated (0.15): ``bearer_flow`` ("app" | "user") and ``bearer_optional`` are
+    # folded into ``callers`` when ``callers`` is empty. ``bearer_flow=None`` means unset.
+    bearer_flow: str | None = None
+    # The delegated scope name the agent exposes (user callers).
     bearer_user_scope: str = "access_as_user"
-    # OPEN mode (intranet-only agents). When True the ``/a2a`` API never 401s for a
-    # missing/invalid bearer — anonymous callers are admitted. A bearer that IS
-    # presented is still decoded for the caller's profile (signature + issuer +
-    # expiry verified; ``aud`` NOT checked, so a token minted for any app in the
-    # tenant yields a profile). Use only where the network itself is the trust
-    # boundary. From A2A_BEARER_OPTIONAL / OIDC_BEARER_OPTIONAL.
     bearer_optional: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.callers:
+            object.__setattr__(self, "callers", parse_callers(None, flow=self.bearer_flow, optional=self.bearer_optional))
+        else:
+            unknown = set(self.callers) - set(CALLER_KINDS)
+            if unknown:
+                raise ValueError(f"callers: unknown kind(s) {sorted(unknown)}; use any of {', '.join(CALLER_KINDS)}")
+            object.__setattr__(self, "callers", frozenset(self.callers))
+
+    @property
+    def accepts_anonymous(self) -> bool:
+        return "anonymous" in self.callers
+
+    @property
+    def accepts_app(self) -> bool:
+        return "app" in self.callers
+
+    @property
+    def accepts_user(self) -> bool:
+        return "user" in self.callers
+
+    @property
+    def app_scope(self) -> str:
+        return f"{self.client_id}/.default"
+
+    @property
+    def user_scope(self) -> str:
+        return f"{self.client_id}/{self.bearer_user_scope}"
 
     @property
     def enabled(self) -> bool:
-        return bool(self.client_id and self.client_secret and self.discovery_url)
+        return bool(self.client_id and self.tenant_id)
+
+    @property
+    def authority(self) -> str | None:
+        if not self.enabled:
+            return None
+        return f"{_ENTRA_LOGIN_HOST}/{self.tenant_id}/v2.0"
+
+    @property
+    def discovery_url(self) -> str | None:
+        if not self.enabled:
+            return None
+        return f"{self.authority}/.well-known/openid-configuration"
+
+    @property
+    def bearer_audience(self) -> str | None:
+        """Entra ID tokens carry the app's client id as ``aud``."""
+        return self.client_id
 
     @classmethod
     def from_env(cls) -> "OIDCSettings":
-        """Resolve settings from environment variables.
-
-        Microsoft Entra ID (``ENTRA_*``) is tried first and, if its three
-        variables are present, synthesises the standard v2.0 discovery URL.
-        Otherwise the generic ``OIDC_*`` variables are read, accepting either
-        an ``OIDC_ISSUER`` (``/.well-known/openid-configuration`` is appended)
-        or an explicit ``OIDC_DISCOVERY_URL``.
-        """
-        entra_client_id = os.environ.get("ENTRA_CLIENT_ID")
-        entra_client_secret = os.environ.get("ENTRA_CLIENT_SECRET")
-        entra_tenant_id = os.environ.get("ENTRA_TENANT_ID")
-
-        client_id = client_secret = discovery_url = None
-        scopes = os.environ.get("OIDC_SCOPES", "openid profile email").strip()
-
-        if entra_client_id and entra_client_secret and entra_tenant_id:
-            client_id = entra_client_id
-            client_secret = entra_client_secret
-            discovery_url = (
-                f"https://login.microsoftonline.com/{entra_tenant_id}"
-                "/v2.0/.well-known/openid-configuration"
-            )
-        else:
-            client_id = os.environ.get("OIDC_CLIENT_ID")
-            client_secret = os.environ.get("OIDC_CLIENT_SECRET")
-            explicit = os.environ.get("OIDC_DISCOVERY_URL", "").strip()
-            issuer = os.environ.get("OIDC_ISSUER", "").strip().rstrip("/")
-            if explicit:
-                discovery_url = explicit
-            elif issuer:
-                discovery_url = f"{issuer}/.well-known/openid-configuration"
-
+        """Resolve settings from ``ENTRA_*`` and ``A2A_BEARER_*`` environment variables."""
+        flow = (os.environ.get("A2A_BEARER_FLOW") or "").strip().lower() or None
+        optional = (os.environ.get("A2A_BEARER_OPTIONAL") or "").strip().lower() in ("1", "true", "yes", "on")
+        if flow or optional:
+            log.warning("A2A_BEARER_FLOW / A2A_BEARER_OPTIONAL are deprecated; set A2A_CALLERS instead")
         return cls(
-            client_id=client_id,
-            client_secret=client_secret,
-            discovery_url=discovery_url,
-            scopes=scopes or "openid profile email",
-            redirect_uri=os.environ.get("OIDC_REDIRECT_URI", "").strip() or None,
-            session_secret=os.environ.get("SESSION_SECRET", "").strip() or None,
-            bearer_audience=(os.environ.get("A2A_BEARER_AUDIENCE")
-                             or os.environ.get("OIDC_BEARER_AUDIENCE") or "").strip() or None,
-            bearer_issuer=(os.environ.get("A2A_BEARER_ISSUER")
-                           or os.environ.get("OIDC_BEARER_ISSUER") or "").strip() or None,
-            bearer_flow=(os.environ.get("A2A_BEARER_FLOW")
-                         or os.environ.get("OIDC_BEARER_FLOW") or "app").strip().lower() or "app",
+            client_id=os.environ.get("ENTRA_CLIENT_ID", "").strip() or None,
+            tenant_id=os.environ.get("ENTRA_TENANT_ID", "").strip() or None,
+            callers=parse_callers(os.environ.get("A2A_CALLERS"), flow=flow, optional=optional),
+            bearer_flow=flow,
             bearer_user_scope=(os.environ.get("A2A_BEARER_USER_SCOPE") or "access_as_user").strip(),
-            bearer_optional=(os.environ.get("A2A_BEARER_OPTIONAL")
-                             or os.environ.get("OIDC_BEARER_OPTIONAL")
-                             or "").strip().lower() in ("1", "true", "yes", "on"),
+            bearer_optional=optional,
         )
 
 
@@ -216,45 +376,34 @@ class OIDCSettings:
 _INSTALLED_SETTINGS: "OIDCSettings | None" = None
 
 
-# Name the single OAuth2 security scheme is registered under on the agent card.
-_A2A_SECURITY_SCHEME_NAME = "entra"
-
-# Entra's v2.0 discovery URL, from which the authorize/token endpoints follow a
-# fixed layout: ``.../{tenant}/v2.0/.well-known/openid-configuration``.
-_ENTRA_DISCOVERY_SUFFIX = "/v2.0/.well-known/openid-configuration"
+# Names of the OAuth2 security schemes on the agent card, one per bearer kind.
+_SCHEME_APP = "entra-app"
+_SCHEME_USER = "entra-user"
 
 
-def _entra_oauth_endpoints(discovery_url: "str | None") -> tuple[str, str]:
-    """Return ``(authorization_url, token_url)`` for an Entra discovery URL, or
-    ``("", "")`` when the URL isn't the recognisable Entra v2.0 layout (a
-    generic OIDC provider — the client reads the endpoints from the metadata
-    document instead)."""
-    if not discovery_url or not discovery_url.endswith(_ENTRA_DISCOVERY_SUFFIX):
-        return ("", "")
-    tenant_base = discovery_url[: -len(_ENTRA_DISCOVERY_SUFFIX)]  # .../{tenant}
-    return (
-        f"{tenant_base}/oauth2/v2.0/authorize",
-        f"{tenant_base}/oauth2/v2.0/token",
-    )
+def _advertised_scope(settings: OIDCSettings) -> str:
+    """The scope the 401 challenge names: the application scope when apps may
+    call, else the delegated one."""
+    return settings.app_scope if settings.accepts_app or not settings.accepts_user else settings.user_scope
 
 
 def apply_agent_card_security(agent_card, settings: "OIDCSettings | None" = None):
     """Advertise this agent's bearer requirement on its public AgentCard.
 
-    When a ``bearer_audience`` is configured the ``/a2a`` surface requires an
-    ``Authorization: Bearer`` token whose ``aud`` equals that audience. A caller
+    When sign-in is enabled the ``/a2a`` surface requires an
+    ``Authorization: Bearer`` token whose ``aud`` equals the client id. A caller
     (another backend) otherwise has no way to learn *which* audience to mint a
     token for except out of band. This stamps the card with a standard A2A
     OAuth2 security scheme carrying the ready-to-use scope
-    (``<audience>/.default``) and the OIDC metadata URL, so a client that
+    (``<client_id>/.default``) and the OIDC metadata URL, so a client that
     resolves the card can acquire the right token with no pre-shared config.
 
-    No-ops (returns the card unchanged) when there is no bearer audience, or
-    when the author already declared security on the card — an explicit
-    declaration is always respected. Mutates and returns ``agent_card``.
+    No-ops (returns the card unchanged) when sign-in is not enabled, or when
+    the author already declared security on the card — an explicit declaration
+    is always respected. Mutates and returns ``agent_card``.
     """
     settings = settings if settings is not None else _INSTALLED_SETTINGS
-    if settings is None or not settings.bearer_audience:
+    if settings is None or not settings.enabled:
         return agent_card
     # Respect an author who declared their own security scheme.
     if len(agent_card.security_schemes) > 0 or len(agent_card.security_requirements) > 0:
@@ -271,173 +420,84 @@ def apply_agent_card_security(agent_card, settings: "OIDCSettings | None" = None
     )
 
     agent_label = agent_card.name or "this agent"
-    # The authorize/token endpoints live in the OIDC metadata document
-    # (``oauth2_metadata_url``), which any client can read. We additionally fill
-    # them inline when they can be derived with certainty (Entra's well-known
-    # layout) so the card is A2A-spec-compliant and usable by clients that don't
-    # follow the metadata URL.
-    authorize_url, token_url = _entra_oauth_endpoints(settings.discovery_url)
+    # Entra's v2.0 layout: ``{host}/{tenant}/oauth2/v2.0/{authorize,token}``.
+    tenant_base = f"{_ENTRA_LOGIN_HOST}/{settings.tenant_id}"
+    authorize_url = f"{tenant_base}/oauth2/v2.0/authorize"
+    token_url = f"{tenant_base}/oauth2/v2.0/token"
 
-    # Advertise the flow that matches how this agent should be called:
-    #   user → authorization_code with the delegated <audience>/access_as_user scope
-    #   app  → client_credentials with the <audience>/.default scope
-    # The caller reads the flow to decide between a delegated (per-user) token and
-    # an application token.
-    if settings.bearer_flow == "user":
-        scope = f"{settings.bearer_audience}/{settings.bearer_user_scope}"
-        flows = OAuthFlows(
-            authorization_code=AuthorizationCodeOAuthFlow(
-                authorization_url=authorize_url,
-                token_url=token_url,
-                scopes={scope: f"Act as the signed-in user when calling {agent_label}"},
-            ),
+    # One scheme per admitted bearer kind, and one requirement per scheme: the
+    # requirement list is a set of alternatives, so a caller satisfies any one.
+    # An EMPTY requirement means "no auth is also fine" (A2A/OpenAPI convention)
+    # and is listed when anonymous callers are admitted.
+    if settings.accepts_app:
+        agent_card.security_schemes[_SCHEME_APP].CopyFrom(SecurityScheme(
+            oauth2_security_scheme=OAuth2SecurityScheme(
+                description=f"Microsoft Entra ID application token (client credentials / managed identity) to call {agent_label}.",
+                flows=OAuthFlows(client_credentials=ClientCredentialsOAuthFlow(
+                    token_url=token_url,
+                    scopes={settings.app_scope: f"Call {agent_label} as an application"},
+                )),
+                oauth2_metadata_url=settings.discovery_url or "",
+            )
+        ))
+        agent_card.security_requirements.append(
+            SecurityRequirement(schemes={_SCHEME_APP: StringList(list=[settings.app_scope])})
         )
-    else:
-        scope = f"{settings.bearer_audience}/.default"
-        flows = OAuthFlows(
-            client_credentials=ClientCredentialsOAuthFlow(
-                token_url=token_url,
-                scopes={scope: f"Call {agent_label} as an application"},
-            ),
+    if settings.accepts_user:
+        agent_card.security_schemes[_SCHEME_USER].CopyFrom(SecurityScheme(
+            oauth2_security_scheme=OAuth2SecurityScheme(
+                description=f"Microsoft Entra ID delegated token (signed-in user, or on-behalf-of) to call {agent_label}.",
+                flows=OAuthFlows(authorization_code=AuthorizationCodeOAuthFlow(
+                    authorization_url=authorize_url,
+                    token_url=token_url,
+                    scopes={settings.user_scope: f"Act as the signed-in user when calling {agent_label}"},
+                )),
+                oauth2_metadata_url=settings.discovery_url or "",
+            )
+        ))
+        agent_card.security_requirements.append(
+            SecurityRequirement(schemes={_SCHEME_USER: StringList(list=[settings.user_scope])})
         )
-
-    scheme = SecurityScheme(
-        oauth2_security_scheme=OAuth2SecurityScheme(
-            description=f"Microsoft Entra ID OAuth2 bearer token required to call {agent_label}.",
-            flows=flows,
-            oauth2_metadata_url=settings.discovery_url or "",
-        )
-    )
-    agent_card.security_schemes[_A2A_SECURITY_SCHEME_NAME].CopyFrom(scheme)
-    agent_card.security_requirements.append(
-        SecurityRequirement(schemes={_A2A_SECURITY_SCHEME_NAME: StringList(list=[scope])})
-    )
+    if settings.accepts_anonymous:
+        agent_card.security_requirements.append(SecurityRequirement())
     return agent_card
 
 
-def _redirect_uri(request: Request, settings: OIDCSettings) -> str:
-    """The OIDC callback URL — must match the URI registered on the provider.
-
-    Built from the external host as ``https://<app-host>/auth/callback``.
-    Ingress terminates TLS, so the public scheme is always ``https`` even
-    though a proxy may reach the app over http on loopback.
-    ``OIDC_REDIRECT_URI`` (``settings.redirect_uri``) overrides it.
-    """
-    if settings.redirect_uri:
-        return settings.redirect_uri
-    host = request.headers.get("x-forwarded-host") or request.url.hostname
-    return f"https://{host}/auth/callback"
-
-
-def _normalise_user(claims: dict) -> dict:
-    """Map standard OIDC id-token claims to the UI's user shape.
-
-    ``preferred_username`` is Entra's email-ish handle; ``email`` is the
-    generic OIDC claim. We keep both covered so the name badge and the
-    tooltip populate across providers.
-    """
-    return {
-        "name": claims.get("name") or claims.get("preferred_username"),
-        "email": claims.get("email") or claims.get("preferred_username"),
-        "sub": claims.get("sub") or claims.get("oid"),
-    }
-
-
-def _build_router(oauth: OAuth, settings: OIDCSettings, on_login=None) -> APIRouter:
-    """Create the ``/auth/*`` + ``/api/me`` routes bound to this OIDC client.
-
-    ``on_login`` — optional ``async (request, token) -> None`` invoked right after
-    a successful sign-in with the full authlib token dict (``access_token``,
-    usually ``refresh_token``, ``expires_at``, ``userinfo``, ``id_token``). The
-    framework itself keeps only the user claims in the session; this hook lets an
-    app that needs the delegated tokens (e.g. to call a downstream API On-Behalf-Of
-    the user) persist them in its own store instead, without the tokens bloating
-    the signed session cookie. A hook failure fails the login (the app opted into
-    needing those tokens, so a silent drop would be worse).
-    """
-    router = APIRouter()
-    client = getattr(oauth, _CLIENT_NAME)
-
-    @router.get("/auth/login")
-    async def login(request: Request):
-        """Kick off the authorization-code flow and redirect to the provider."""
-        return await client.authorize_redirect(request, _redirect_uri(request, settings))
-
-    @router.get("/auth/callback")
-    async def callback(request: Request):
-        """Complete the flow: exchange the code for tokens and record the user."""
-        try:
-            token = await client.authorize_access_token(request)
-        except Exception as exc:  # authlib raises OAuthError on provider failure
-            log.warning("Login failed: %s", exc)
-            raise HTTPException(401, "login failed") from exc
-        # authlib parses + validates the id_token into ``userinfo`` when the
-        # ``openid`` scope is present and server metadata (jwks) is loaded.
-        claims = token.get("userinfo") or {}
-        if not claims:
-            raise HTTPException(401, "no id_token in provider response")
-        request.session["user"] = _normalise_user(dict(claims))
-        if on_login is not None:
-            # Hand the app the full token set to persist (refresh token etc.).
-            # Runs before the session cookie is finalised on the redirect.
-            await on_login(request, dict(token))
-        log.info("User signed in: %s", request.session["user"].get("email"))
-        return RedirectResponse("/")
-
-    @router.get("/auth/logout")
-    async def logout(request: Request):
-        """Clear the local session (does not sign the user out of the provider)."""
-        request.session.clear()
-        return RedirectResponse("/")
-
-    @router.get("/auth/status")
-    async def auth_status(request: Request) -> dict:
-        """Public probe for the UI header link (Sign in vs Sign out)."""
-        return {"authenticated": bool(request.session.get("user"))}
-
-    @router.get("/api/me")
-    async def me(request: Request) -> dict:
-        """Report auth state + the signed-in user (drives the UI name badge)."""
-        if not settings.enabled:
-            return {"auth_enabled": False, "user": None}
-        return {"auth_enabled": True, "user": request.session.get("user")}
-
-    return router
-
-
 class RequireAuthMiddleware:
-    """Pure-ASGI gate: block unauthenticated requests, pass the rest through.
+    """Pure-ASGI gate: admit the caller kinds the agent accepts, reject the rest.
 
-    Reads the session populated by ``SessionMiddleware`` (which must sit
-    outside this one). Authenticated requests are handed straight to the
-    inner app with no response wrapping, so SSE on ``/a2a`` streams
-    unimpeded. API prefixes get a bare ``401``; browser paths are redirected
-    to ``/auth/login``.
-
-    When a :class:`BearerValidator` is configured, API-prefix requests that
-    carry a valid ``Authorization: Bearer`` access token are also admitted —
-    the service-to-service path, alongside the browser session cookie.
+    Public paths and the agent card pass without a token. Everything else needs
+    an ``Authorization: Bearer`` token that :class:`BearerValidator` accepts
+    (signature, issuer, audience = this app, expiry) **and** whose kind
+    (``app`` or ``user``) is in ``settings.callers``; a token of a kind the agent
+    does not admit gets ``403``. Without a token, API prefixes are admitted only
+    when ``anonymous`` is in ``settings.callers``; otherwise ``401`` with an RFC
+    6750 ``WWW-Authenticate`` challenge. The resolved :class:`Caller` is exposed
+    as ``request.state.caller`` (and the legacy ``request.state.user`` dict).
+    Admitted requests are handed straight to the inner app with no response
+    wrapping, so SSE on ``/a2a`` streams unimpeded.
     """
 
-    def __init__(self, app, settings: OIDCSettings, bearer=None) -> None:
+    def __init__(self, app, settings: OIDCSettings, bearer) -> None:
         self.app = app
+        self._settings = settings
         self._public_paths = settings.public_paths
         self._api_prefixes = settings.api_prefixes
         self._public_agent_card = settings.public_agent_card
         self._bearer = bearer
+        self._accept_anonymous = settings.accepts_anonymous
         # Advertised on the 401 challenge so a service-to-service caller can
         # discover which audience to mint a token for (see _challenge_headers).
         self._bearer_audience = settings.bearer_audience
         self._discovery_url = settings.discovery_url
-        self._bearer_optional = settings.bearer_optional
+        self._challenge_scope = _advertised_scope(settings)
 
     async def __call__(self, scope, receive, send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
         path = scope.get("path", "")
-        session = scope.get("session") or {}
-        if session.get("user") or path in self._public_paths:
+        if path in self._public_paths:
             await self.app(scope, receive, send)
             return
         # The A2A agent card is a public discovery document (spec convention):
@@ -446,50 +506,66 @@ class RequireAuthMiddleware:
         if self._public_agent_card and path.endswith(_AGENT_CARD_SUFFIX):
             await self.app(scope, receive, send)
             return
-        is_api = path.startswith(self._api_prefixes)
-        if is_api and self._bearer is not None:
-            claims = await self._bearer.validate(_bearer_token(scope))
-            if claims is not None:
-                # Expose the verified caller to the app the same shape a session
-                # does, so downstream handlers can read request.session["user"].
-                sess = scope.get("session")
-                if isinstance(sess, dict):
-                    sess.setdefault("user", {"sub": claims.get("sub"),
-                                             "email": claims.get("email") or claims.get("upn"),
-                                             "token": "bearer"})
-                await self.app(scope, receive, send)
+
+        token = _bearer_token(scope)
+        claims = await self._bearer.validate(token) if token else None
+        if claims is not None:
+            caller = Caller.from_claims(claims, token)
+            if caller.kind not in self._settings.callers:
+                log.info("bearer of kind %r refused: this agent admits %s", caller.kind, sorted(self._settings.callers))
+                response = Response(
+                    content=_json_bytes({
+                        "error": "caller_not_allowed",
+                        "detail": f"a {caller.kind} token is not accepted here",
+                        "accepted": sorted(self._settings.callers),
+                    }),
+                    status_code=403,
+                    media_type="application/json",
+                )
+                await response(scope, receive, send)
                 return
-        # OPEN mode: the API is admitted without a verified bearer (intranet is the
-        # trust boundary). A valid bearer, if any, was already turned into a profile
-        # above; here the caller is simply anonymous.
-        if is_api and self._bearer_optional:
+            self._admit(scope, caller)
             await self.app(scope, receive, send)
             return
-        if is_api:
-            response: Response = Response(status_code=401, headers=self._challenge_headers())
-        else:
-            response = RedirectResponse("/auth/login")
+        # No or invalid token. Anonymous callers are admitted on the API surfaces
+        # only when the agent says so (the network is then the trust boundary).
+        if self._accept_anonymous and path.startswith(self._api_prefixes):
+            if token:
+                log.info("bearer rejected; admitted anonymously because this agent accepts anonymous callers")
+            self._admit(scope, Caller.anonymous())
+            await self.app(scope, receive, send)
+            return
+        response = Response(status_code=401, headers=self._challenge_headers())
         await response(scope, receive, send)
 
-    def _challenge_headers(self) -> dict:
-        """RFC 6750 ``WWW-Authenticate`` challenge for a rejected API request.
+    @staticmethod
+    def _admit(scope, caller: Caller) -> None:
+        state = scope.setdefault("state", {})
+        state["caller"] = caller
+        state["user"] = caller.as_user_dict()
 
-        When bearer acceptance is on, advertise the ``resource`` (the audience a
-        token must carry) and a ready-to-use ``scope`` (``<audience>/.default``),
-        plus the ``authorization_uri`` (the OIDC discovery document). A
-        service-to-service client can then mint the right token and retry without
-        the operator pre-sharing the audience out of band. Absent a configured
-        bearer audience there's nothing to mint for, so no challenge is sent.
+    def _challenge_headers(self) -> dict:
+        """RFC 6750 ``WWW-Authenticate`` challenge for a rejected request.
+
+        Advertises the ``resource`` (the audience a token must carry), a
+        ready-to-use ``scope`` (the application scope when apps may call, else
+        the delegated one), and the ``authorization_uri`` (the OIDC discovery
+        document). A service-to-service client can then mint the right token
+        and retry without the operator pre-sharing the audience out of band.
         """
-        if not (self._bearer is not None and self._bearer_audience):
-            return {}
         parts = [
             f'resource="{self._bearer_audience}"',
-            f'scope="{self._bearer_audience}/.default"',
+            f'scope="{self._challenge_scope}"',
         ]
         if self._discovery_url:
             parts.append(f'authorization_uri="{self._discovery_url}"')
         return {"WWW-Authenticate": "Bearer " + ", ".join(parts)}
+
+
+def _json_bytes(obj) -> bytes:
+    import json
+
+    return json.dumps(obj).encode()
 
 
 def _bearer_token(scope) -> str:
@@ -503,145 +579,72 @@ def _bearer_token(scope) -> str:
     return ""
 
 
-def install_auth(
-    app: FastAPI,
-    *,
-    settings: OIDCSettings | None = None,
-    require_login: bool | None = None,
-    on_login=None,
-) -> OIDCSettings:
-    """Wire the ``/auth`` routes, session cookie, and (when enabled) the gate.
+def install_auth(app: FastAPI, *, settings: OIDCSettings | None = None) -> OIDCSettings:
+    """Install the bearer-token gate and the ``/api/auth-config`` route.
 
     Call once, right after creating the FastAPI app and before mounting the
-    A2A server / UI, so the session + gate wrap everything.
+    A2A server / UI, so the gate wraps everything.
 
     Args:
         app: the FastAPI application to secure.
         settings: explicit configuration. Defaults to
-            :meth:`OIDCSettings.from_env` (Entra-first).
-        require_login: force the login gate on/off. ``None`` (default) ties
-            it to ``settings.enabled`` — gated in the cluster where
-            credentials are injected, open locally where they aren't.
-        on_login: optional ``async (request, token) -> None`` called after a
-            successful sign-in with the full authlib token dict. Use it to
-            persist the delegated ``refresh_token`` in your own store when the
-            app needs to call a downstream API On-Behalf-Of the user (the
-            framework session keeps only the user claims). See
-            :func:`_build_router`.
+            :meth:`OIDCSettings.from_env`.
 
     Returns the resolved :class:`OIDCSettings` so the caller can branch on
     ``settings.enabled`` (e.g. to pass :func:`auth_ui_kwargs` to the UI).
+
+    Raises:
+        ValueError: only one of ``ENTRA_CLIENT_ID`` / ``ENTRA_TENANT_ID`` is set.
+            Failing here keeps a half-configured deployment from starting open.
     """
-    from starlette.middleware.sessions import SessionMiddleware
+    from ._bearer import BearerValidator
 
     settings = settings or OIDCSettings.from_env()
+    if bool(settings.client_id) != bool(settings.tenant_id):
+        raise ValueError(
+            "Entra sign-in needs both ENTRA_CLIENT_ID and ENTRA_TENANT_ID; "
+            "only one is set."
+        )
     # Remember the resolved settings so build_a2a_app can stamp the agent card's
     # OAuth2 requirement without the author passing them through explicitly.
     global _INSTALLED_SETTINGS
     _INSTALLED_SETTINGS = settings
-    gate_on = settings.enabled if require_login is None else require_login
     log.info(
-        "install_auth: OIDC %s, login gate %s",
-        "configured" if settings.enabled else "not configured",
-        "ON" if gate_on else "OFF",
+        "install_auth: Entra sign-in %s",
+        "ON" if settings.enabled else "OFF (open access)",
     )
+
+    @app.get("/api/auth-config")
+    async def auth_config() -> dict:
+        """Public: what the SPA needs to start the MSAL sign-in."""
+        if not settings.enabled:
+            return {"enabled": False}
+        return {
+            "enabled": True,
+            "clientId": settings.client_id,
+            "authority": settings.authority,
+            "scopes": list(_LOGIN_SCOPES),
+        }
 
     if settings.enabled:
-        oauth = OAuth()
-        oauth.register(
-            name=_CLIENT_NAME,
-            client_id=settings.client_id,
-            client_secret=settings.client_secret,
-            server_metadata_url=settings.discovery_url,
-            client_kwargs={"scope": settings.scopes},
-        )
-        app.include_router(_build_router(oauth, settings, on_login=on_login))
-    else:
-        # No provider configured: still mount the routes so the UI's Sign-in
-        # link is wired. ``/auth/status`` answers ``{authenticated: false}``
-        # and ``/api/me`` reports ``auth_enabled: false``; the login handshake
-        # itself 503s until credentials are supplied.
-        app.include_router(_build_disabled_router(settings))
-
-    # Install the gate + UserBadge-free design: the UI reads /api/me natively.
-    # Added before SessionMiddleware so that — since Starlette runs the
-    # last-added middleware outermost — the session is populated first and the
-    # gate can read it.
-    if gate_on:
-        bearer = None
-        # Build the validator when an audience is pinned, OR in open mode (where it
-        # reads a caller's profile from any token). Open mode only needs the
-        # discovery document to verify signatures/issuer.
-        if settings.enabled and (settings.bearer_audience
-                                 or (settings.bearer_optional and settings.discovery_url)):
-            from ._bearer import BearerValidator
-
-            bearer = BearerValidator(
-                settings.discovery_url,
-                settings.bearer_audience or "",
-                issuer=settings.bearer_issuer,
-                accept_any_audience=settings.bearer_optional,
-            )
-            log.info(
-                "install_auth: bearer-token acceptance ON (aud=%s%s)",
-                settings.bearer_audience or "any",
-                ", OPEN/optional" if settings.bearer_optional else "",
-            )
-        if settings.bearer_optional:
-            log.info("install_auth: /a2a OPEN mode — API admits anonymous callers")
+        bearer = BearerValidator(settings.discovery_url, settings.client_id or "")
+        log.info("install_auth: admitted callers: %s", ", ".join(sorted(settings.callers)))
+        if settings.accepts_anonymous:
+            log.info("install_auth: API prefixes admit anonymous callers — the network is the trust boundary")
         app.add_middleware(RequireAuthMiddleware, settings=settings, bearer=bearer)
-
-    # Sign session cookies. In the cluster the stable, replica-shared client
-    # secret keys the signature; locally a random per-process key is fine
-    # (sessions simply don't survive a restart, which local dev never needs).
-    app.add_middleware(
-        SessionMiddleware,
-        secret_key=settings.session_secret
-        or settings.client_secret
-        or secrets.token_hex(32),
-        https_only=settings.enabled,
-        same_site="lax",
-    )
     return settings
-
-
-def _build_disabled_router(settings: OIDCSettings) -> APIRouter:
-    """Routes for the auth-not-configured case (local dev with no credentials)."""
-    router = APIRouter()
-
-    @router.get("/auth/login")
-    async def login() -> Response:
-        raise HTTPException(503, "sign-in is not configured on this deployment")
-
-    @router.get("/auth/logout")
-    async def logout(request: Request):
-        request.session.clear()
-        return RedirectResponse("/")
-
-    @router.get("/auth/status")
-    async def auth_status(request: Request) -> dict:
-        return {"authenticated": bool(request.session.get("user"))}
-
-    @router.get("/api/me")
-    async def me(request: Request) -> dict:
-        return {"auth_enabled": False, "user": None}
-
-    return router
 
 
 def auth_ui_kwargs(
     settings: OIDCSettings | None = None,
     *,
-    login_url: str = "/auth/login",
-    logout_url: str = "/auth/logout",
-    auth_status_url: str = "/auth/status",
-    user_info_url: str = "/api/me",
+    auth_config_url: str = "/api/auth-config",
 ) -> dict:
-    """Return the ``build_a2a_ui`` kwargs that wire the UI's auth affordances.
+    """Return the ``build_a2a_ui`` kwargs that wire the UI's sign-in.
 
-    When auth is enabled, the UI header shows a Sign-in / Sign-out link and
-    (via ``user_info_url``) the signed-in user's name. When it's disabled an
-    empty dict is returned so the UI shows no auth UI at all::
+    When sign-in is enabled the UI loads ``auth_config_url``, signs the user in
+    with MSAL.js and sends the ID token as a bearer. When it's disabled an empty
+    dict is returned so the UI runs open with no auth UI::
 
         settings = install_auth(app)
         app.mount("/", build_a2a_ui(..., **auth_ui_kwargs(settings)))
@@ -649,9 +652,4 @@ def auth_ui_kwargs(
     settings = settings or OIDCSettings.from_env()
     if not settings.enabled:
         return {}
-    return {
-        "login_url": login_url,
-        "logout_url": logout_url,
-        "auth_status_url": auth_status_url,
-        "user_info_url": user_info_url,
-    }
+    return {"auth_config_url": auth_config_url}
