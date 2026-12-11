@@ -16,13 +16,14 @@ import logging
 import time
 
 import httpx
-from authlib.jose import JsonWebKey, JsonWebToken
-from authlib.jose.errors import JoseError
+from joserfc import jwt
+from joserfc.errors import JoseError
+from joserfc.jwk import KeySet
 
 log = logging.getLogger("fast_a2a_app.auth")
 
 # Only RS256 (what Entra and the common OIDC providers sign access tokens with).
-_JWT = JsonWebToken(["RS256"])
+_ALGORITHMS = ["RS256"]
 _JWKS_MIN_REFETCH_S = 60  # don't hammer the JWKS endpoint on a burst of bad kids
 
 
@@ -46,7 +47,7 @@ class BearerValidator:
         self._accept_any_audience = accept_any_audience
         self._issuer = issuer
         self._jwks_uri: str | None = None
-        self._keyset = JsonWebKey.import_key_set(jwks) if jwks else None
+        self._keyset = KeySet.import_key_set(jwks) if jwks else None
         self._fetched_at = 0.0
 
     async def _load_metadata(self, client: httpx.AsyncClient) -> None:
@@ -66,8 +67,8 @@ class BearerValidator:
         have_kid = False
         if self._keyset is not None and kid:
             try:
-                have_kid = self._keyset.find_by_kid(kid) is not None
-            except (ValueError, KeyError):
+                have_kid = self._keyset.get_by_kid(kid) is not None
+            except (ValueError, KeyError, JoseError):
                 have_kid = False
         if self._keyset is not None and (kid is None or have_kid):
             return
@@ -77,7 +78,7 @@ class BearerValidator:
             await self._load_metadata(client)
             resp = await client.get(self._jwks_uri)
             resp.raise_for_status()
-            self._keyset = JsonWebKey.import_key_set(resp.json())
+            self._keyset = KeySet.import_key_set(resp.json())
             self._fetched_at = time.monotonic()
 
     async def validate(self, token: str) -> dict | None:
@@ -95,9 +96,10 @@ class BearerValidator:
             # open/optional mode, where the token is only a profile, not a grant).
             if not self._accept_any_audience:
                 options["aud"] = {"essential": True, "value": self._audience}
-            claims = _JWT.decode(token, key=self._keyset, claims_options=options)
-            claims.validate()  # exp/nbf/iat + the options above; raises on failure
-            return dict(claims)
+            decoded = jwt.decode(token, self._keyset, algorithms=_ALGORITHMS)
+            # exp/nbf/iat + the options above; raises on failure
+            jwt.JWTClaimsRegistry(**options).validate(decoded.claims)
+            return dict(decoded.claims)
         except (JoseError, httpx.HTTPError, ValueError, KeyError) as exc:
             log.info("bearer token rejected: %s", exc)
             return None

@@ -10,7 +10,8 @@ import asyncio
 import time
 
 import pytest
-from authlib.jose import JsonWebKey, jwt
+from joserfc import jwt
+from joserfc.jwk import RSAKey
 
 from fast_a2a_app._bearer import BearerValidator
 
@@ -20,8 +21,8 @@ AUD = "api://agent-app-id"
 
 @pytest.fixture(scope="module")
 def keys():
-    key = JsonWebKey.generate_key("RSA", 2048, {"kid": "k1"}, is_private=True)
-    jwks = {"keys": [key.as_dict(is_private=False)]}
+    key = RSAKey.generate_key(2048, {"kid": "k1"})
+    jwks = {"keys": [key.as_dict(private=False)]}
     return key, jwks
 
 
@@ -30,7 +31,7 @@ def _token(key, *, aud=AUD, iss=ISSUER, exp_delta=3600, kid="k1"):
     header = {"alg": "RS256", "kid": kid}
     payload = {"iss": iss, "aud": aud, "sub": "user-1", "email": "u@x",
                "iat": now, "nbf": now, "exp": now + exp_delta}
-    return jwt.encode(header, payload, key).decode("ascii")
+    return jwt.encode(header, payload, key)
 
 
 def _validator(jwks):
@@ -65,7 +66,7 @@ def test_accept_any_audience_still_enforces_issuer_expiry_signature(keys):
     v = _validator_any_aud(jwks)
     assert asyncio.run(v.validate(_token(key, iss="https://evil/v2.0"))) is None   # wrong issuer
     assert asyncio.run(v.validate(_token(key, exp_delta=-10))) is None             # expired
-    other = JsonWebKey.generate_key("RSA", 2048, {"kid": "k1"}, is_private=True)
+    other = RSAKey.generate_key(2048, {"kid": "k1"})
     assert asyncio.run(v.validate(_token(other, aud="api://whatever"))) is None    # bad signature
 
 
@@ -81,7 +82,7 @@ def test_expired_token_rejected(keys):
 
 def test_bad_signature_rejected(keys):
     _key, jwks = keys
-    other = JsonWebKey.generate_key("RSA", 2048, {"kid": "k1"}, is_private=True)
+    other = RSAKey.generate_key(2048, {"kid": "k1"})
     forged = _token(other)  # signed by a key not in the JWKS
     assert asyncio.run(_validator(jwks).validate(forged)) is None
 

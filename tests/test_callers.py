@@ -7,7 +7,8 @@ import time
 
 import pytest
 from a2a.types import AgentCapabilities, AgentCard
-from authlib.jose import JsonWebKey, jwt
+from joserfc import jwt
+from joserfc.jwk import RSAKey
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
@@ -22,14 +23,14 @@ SP_OID = "sp-object-id"
 
 @pytest.fixture(scope="module")
 def keys():
-    key = JsonWebKey.generate_key("RSA", 2048, {"kid": "k1"}, is_private=True)
-    return key, {"keys": [key.as_dict(is_private=False)]}
+    key = RSAKey.generate_key(2048, {"kid": "k1"})
+    return key, {"keys": [key.as_dict(private=False)]}
 
 
 def _token(key, **claims):
     now = int(time.time())
     payload = {"iss": ISSUER, "aud": AUD, "iat": now, "nbf": now, "exp": now + 3600, "tid": "tenant", **claims}
-    return jwt.encode({"alg": "RS256", "kid": "k1"}, payload, key).decode("ascii")
+    return jwt.encode({"alg": "RS256", "kid": "k1"}, payload, key)
 
 
 def _app_token(key, **extra):
@@ -85,19 +86,19 @@ def test_from_env_reads_a2a_callers(monkeypatch):
 
 def test_caller_from_claims_app_user_and_id_token(keys):
     key, _ = keys
-    app = Caller.from_claims(jwt.decode(_app_token(key), key), "tok")
+    app = Caller.from_claims(jwt.decode(_app_token(key), key).claims, "tok")
     assert app.is_app and app.app_id == "caller-app-id" and app.roles == ("A2A.Call",) and app.token == "tok"
     assert app.user_id is None and app.display == "caller-app-id" and app.as_user_dict() == {"sub": SP_OID, "name": "caller-app-id", "email": None}
     idtyp = Caller.from_claims({"idtyp": "app", "sub": "x", "oid": "y", "name": "svc"})
     assert idtyp.is_app
 
-    user = Caller.from_claims(jwt.decode(_user_token(key), key))
+    user = Caller.from_claims(jwt.decode(_user_token(key), key).claims)
     assert user.is_user and user.user_id == "user-oid" and user.user_name == "Dani Doe" and user.user_email == "dani@x"
     assert user.scopes == ("access_as_user",) and user.app_id == "switch-bridge-app-id" and user.tenant_id == "tenant"
     assert user.display == "Dani Doe (via switch-bridge-app-id)"
     assert user.as_user_dict() == {"sub": "user-oid", "name": "Dani Doe", "email": "dani@x"}
 
-    me = Caller.from_claims(jwt.decode(_id_token(key), key))
+    me = Caller.from_claims(jwt.decode(_id_token(key), key).claims)
     assert me.is_user and me.app_id == AUD
     assert Caller.anonymous().is_anonymous and Caller.anonymous().display == "anonymous" and Caller.anonymous().as_user_dict() is None
 
