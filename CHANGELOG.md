@@ -14,7 +14,11 @@
     `ETag` / `If-Match` and 409 on a lost race;
   - the per-business-agent A2A endpoints, cached by version, and `url`, `owner` and `acl` on every extended card.
 - **Chat commands** `/create`, `/config`, `/settings`, `/delete`, `/agents`, on the same service as the routes.
-  `BusinessAgents(commands=False)` turns them off.
+  Changes need a signed-in user (or an administrator): a chat bridge's app token is not enough.
+  `BusinessAgents(commands=False)` turns the automatic handling off; the agent can then run them itself, in its own
+  order, with `service.handle_command(text, caller, business_agent)`.
+- `BusinessAgents.is_admin(caller)` for agent-specific administrators, and `on_deleted(id)` to release what the agent
+  keeps per business agent.
 - **`get_business_agent(context)` / `current_business_agent()`**: the active business agent (`id`, `config` with schema
   defaults, `owner`, `acl`, `card`), or `None` on the foundational endpoint.
 - **Config stores on the task store's database**: `MemoryConfigStore`, `SqliteConfigStore` (same connection and writer

@@ -430,8 +430,10 @@ Serves the AI Hub Agent Library contract and one A2A endpoint per business agent
 | `acl` | manage `[]`, use `["*"]`, see `["*"]` | default `groups_manage` / `groups_use` / `groups_see`; a business agent's own ACL overrides it per key |
 | `admins` | `()` | e-mails that manage every business agent |
 | `admin_roles` | `()` | app roles on the token that manage every business agent (e.g. the AI Hub's service principal) |
+| `is_admin` | `None` | `is_admin(caller) -> bool`: further administrators (never consulted for anonymous callers) |
+| `on_deleted` | `None` | `on_deleted(id)`, sync or async, after a business agent was deleted |
 | `groups` | token `groups` claim | `groups(caller) -> iterable of group ids`, sync or async |
-| `commands` | `True` | serve `/create`, `/config`, `/settings`, `/delete`, `/agents` |
+| `commands` | `True` | answer `/create`, `/config`, `/settings`, `/delete`, `/agents` before `invoke`; with `False`, call `service.handle_command(text, caller, business_agent)` yourself |
 | `base_url` | derived | public base URL; default the foundational card's interface URL without `/a2a`, else the request's |
 | `max_agents` | `None` | optional cap on the number of business agents |
 

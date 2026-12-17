@@ -1,6 +1,6 @@
 # Plan: business agents in fast_a2a_app
 
-Status: phases 1–4 implemented (0.17.0); phase 5 (task-agent migration) open
+Status: implemented (0.17.0), including phase 5 (task-agent migration)
 
 ## Why
 

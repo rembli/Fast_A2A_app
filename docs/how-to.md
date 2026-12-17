@@ -969,10 +969,13 @@ People can also manage business agents from the chat. These commands are answere
 | `/delete <id>` | foundational endpoint | owner / `groups_manage` |
 | `/agents` | foundational endpoint | lists what the caller may see |
 
-They go through the same checks as the HTTP routes. Values are converted to the type the schema declares
+They go through the same checks as the HTTP routes; changes (`/create`, `/settings`, `/delete`) need a signed-in
+user, because a chat bridge calls with its own app token on behalf of anyone in the room. Values are converted to the type the schema declares
 (`level=3` is an integer, `notify=yes` a boolean). Any other message, including `/help` and your own commands, reaches
-your agent unchanged; the text for your help is in `fast_a2a_app.business.commands.HELP`. Turn the commands off with
-`BusinessAgents(commands=False)`.
+your agent unchanged; the text for your help is in `fast_a2a_app.business.commands.HELP`. To decide yourself when they
+run (for example never on messages your agent only overheard), set `BusinessAgents(commands=False)` and call
+`await service.handle_command(text, get_caller(context), get_business_agent(context))` (`service` is what
+`mount_business_agents` returned); it returns the reply, or `None` when the text is not one of these commands.
 
 ### Where business agents are stored
 

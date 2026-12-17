@@ -364,14 +364,26 @@ def _routes(service: BusinessAgentService, endpoints: _Endpoints, a2a_path: str)
 
 def _first_segments(app) -> set[str]:
     """First path segments of the app's own routes (not the business routes): never business agent ids."""
-    out = set()
-    for r in app.router.routes:
-        if getattr(r, "_fast_a2a_business", False):
-            continue
-        seg = (getattr(r, "path", "") or "").strip("/").split("/")[0]
+    out: set[str] = set()
+    for path in _route_paths(app.router.routes):
+        seg = path.strip("/").split("/")[0]
         if seg and not seg.startswith("{"):
             out.add(seg)
     return out
+
+
+def _route_paths(routes, prefix: str = ""):
+    for r in routes:
+        if getattr(r, "_fast_a2a_business", False):
+            continue
+        path = getattr(r, "path", None)
+        if isinstance(path, str):
+            yield prefix + path
+            continue
+        context = getattr(r, "include_context", None)  # FastAPI >= 0.168 keeps include_router() lazily
+        router = getattr(context, "included_router", None)
+        if router is not None:
+            yield from _route_paths(router.routes, prefix + (getattr(context, "prefix", "") or ""))
 
 
 # ── what the gate needs to know ────────────────────────────────────────────────

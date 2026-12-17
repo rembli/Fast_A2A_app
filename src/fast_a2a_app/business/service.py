@@ -261,3 +261,20 @@ class BusinessAgentService:
         except VersionConflict as exc:
             raise Conflict(f"Business agent '{id}' changed in the meantime; read it again.") from exc
         log.info("business agent '%s' deleted by %s", id, who(caller))
+        if self.settings.on_deleted is not None:
+            result = self.settings.on_deleted(id)
+            if inspect.isawaitable(result):
+                await result
+
+    async def handle_command(self, text: str, caller: Caller, business_agent=None) -> str | None:
+        """The reply to a business-agent chat command (``/create``, ``/config``, ...), or ``None`` when
+        ``text`` is not one. For agents that run the commands themselves (``BusinessAgents(commands=False)``)."""
+        from . import commands
+
+        return await commands.handle(self, text, caller, business_agent)
+
+    def require_user(self, caller: Caller) -> None:
+        """Chat changes need a signed-in user (or an administrator). An app token is not enough: a chat
+        bridge calls with its own token on behalf of anyone in the room."""
+        if self.auth_on and not caller.is_user and not access.is_admin(caller, self.settings):
+            raise Unauthorized("Changing business agents from the chat needs a signed-in user.")

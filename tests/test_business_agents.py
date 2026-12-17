@@ -194,10 +194,17 @@ def test_id_shapes(good):
 
 
 def test_ids_of_other_routes_are_reserved():
-    client, _ = _app()
+    from fastapi import APIRouter
+
+    client, service = _app()
     client.app.add_api_route("/metrics", lambda: {"ok": True})
+    ops = APIRouter(prefix="/ops")
+    ops.add_api_route("/run", lambda: {"ran": True}, methods=["POST"])
+    client.app.include_router(ops)                                    # FastAPI >= 0.168: an _IncludedRouter
     assert _create(client, id="metrics").status_code in (404, 405)
     assert client.get("/metrics").json() == {"ok": True}
+    _create(client, id="ops")
+    assert service.is_reserved("ops") and asyncio.run(service.store.list()) == []
 
 
 # ── the business agent's A2A endpoint ──────────────────────────────────────────
@@ -346,3 +353,32 @@ def test_acl(secured, keys):
     assert "may not manage" in _reply(_send(client, "/a2a/", "/delete team-a", headers=member))
     assert "`team-a`" in _reply(_send(client, "/a2a/", "/agents", headers=other))             # groups_see: "*"
     assert client.delete("/team-a", headers=admin).status_code == 204
+
+
+def test_chat_changes_need_a_user_not_an_app(secured, keys):
+    """A chat bridge calls with its own app token for anyone in the room: that must not own business agents."""
+    key, _ = keys
+    bridge = _app_token(key)
+    assert "signed-in user" in _reply(_send(secured, "/a2a/", "/create team-z project=Z", headers=bridge))
+    assert "Created" in _reply(_send(secured, "/a2a/", "/create team-z project=Z", headers=_token(key)))
+    assert "signed-in user" in _reply(_send(secured, "/a2a/", "/delete team-z", headers=bridge))
+    assert "project: Z" in _reply(_send(secured, "/a2a/", "/config team-z", headers=bridge))    # reading is fine
+
+
+def test_is_admin_hook_on_deleted_and_handle_command():
+    deleted = []
+    settings = BusinessAgents(schema=SCHEMA, commands=False, is_admin=lambda c: c.user_email == "root@x",
+                              on_deleted=lambda id: deleted.append(id))
+    client, service = _app(settings=settings)
+    assert _reply(_send(client, "/a2a/", "/agents")) == "foundational as anonymous"          # commands off
+    assert _create(client).status_code == 201
+    assert client.delete("/team-a").status_code == 204 and deleted == ["team-a"]
+    from fast_a2a_app import Caller
+
+    reply = asyncio.run(service.handle_command("/create team-b project=B", Caller.anonymous()))
+    assert "Created business agent `team-b`" in reply
+    assert asyncio.run(service.handle_command("hello", Caller.anonymous())) is None
+    from fast_a2a_app.business.access import is_admin
+
+    assert is_admin(Caller(kind="user", user_email="root@x"), settings)
+    assert not is_admin(Caller(kind="user", user_email="eve@x"), settings)

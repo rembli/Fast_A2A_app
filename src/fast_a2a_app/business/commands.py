@@ -102,6 +102,8 @@ async def _run(service, name: str, args: list[str], caller: Caller, scoped: Busi
     base = service.base()
     if name in ("/create", "/delete", "/agents") and scoped is not None:
         return f"{name} works on the foundational agent only; this endpoint is the business agent `{scoped.id}`."
+    if name in ("/create", "/settings", "/delete") and (name != "/settings" or args):
+        service.require_user(caller)
     if name == "/create":
         if not args:
             return "Usage: /create <id> [key=value ...]"

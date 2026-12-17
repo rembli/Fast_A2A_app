@@ -1,7 +1,7 @@
 """Who may see, use and manage a business agent.
 
-Order of checks: the owner always passes; then ``admins`` (e-mails) and ``admin_roles`` (app roles on
-the token); then the ACL. ``groups_manage`` implies use and see, ``groups_use`` implies see. ``"*"``
+Order of checks: the owner always passes; then ``admins`` (e-mails), ``admin_roles`` (app roles on
+the token) and the ``is_admin`` predicate; then the ACL. ``groups_manage`` implies use and see, ``groups_use`` implies see. ``"*"``
 in a list matches every caller the gate admitted. Managing always needs a verified identity; an
 anonymous caller never manages. With sign-in off (no gate) every check passes.
 """
@@ -52,7 +52,9 @@ def is_admin(caller: Caller, settings: BusinessAgents) -> bool:
         return False
     if any(same_person(caller, a) for a in settings.admins):
         return True
-    return bool(set(caller.roles) & set(settings.admin_roles))
+    if set(caller.roles) & set(settings.admin_roles):
+        return True
+    return bool(settings.is_admin is not None and settings.is_admin(caller))
 
 
 async def allowed(caller: Caller, level: str, *, owner: str, acl: Mapping[str, Any], settings: BusinessAgents,

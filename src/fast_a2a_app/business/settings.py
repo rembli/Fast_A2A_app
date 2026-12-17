@@ -29,11 +29,19 @@ class BusinessAgents:
     ``admins`` / ``admin_roles``
         User e-mails, and app roles on the token (e.g. the AI Hub's service principal), that may
         manage every business agent.
+    ``is_admin``
+        Optional predicate ``is_admin(caller) -> bool`` for agent-specific administrators (checked
+        after ``admins`` / ``admin_roles``; never consulted for anonymous callers).
+    ``on_deleted``
+        Optional hook, sync or async, ``on_deleted(id)`` after a business agent was deleted (e.g. to
+        release what the agent keeps per business agent).
     ``groups``
         Optional resolver ``groups(caller) -> iterable of group ids``, sync or async. Defaults to the
         token's ``groups`` claim.
     ``commands``
-        Serve the chat commands ``/create``, ``/config``, ``/settings``, ``/delete``, ``/agents``.
+        Answer the chat commands ``/create``, ``/config``, ``/settings``, ``/delete``, ``/agents`` before
+        ``invoke`` runs. With ``False`` the agent can still run them itself, where it wants, with
+        :meth:`BusinessAgentService.handle_command`.
     ``base_url``
         Public base URL of the agent (cards say ``{base_url}/{id}``). Defaults to the foundational
         card's interface URL without its ``/a2a``, else the request's own base URL.
@@ -49,6 +57,8 @@ class BusinessAgents:
     )
     admins: tuple[str, ...] = ()
     admin_roles: tuple[str, ...] = ()
+    is_admin: Callable[[Any], bool] | None = None
+    on_deleted: Callable[[str], Any] | None = None
     groups: Callable[[Any], Any] | None = None
     commands: bool = True
     base_url: str | None = None
