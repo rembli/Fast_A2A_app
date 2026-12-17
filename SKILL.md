@@ -364,7 +364,7 @@ import os
 from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fast_a2a_app import a2a_ui, build_a2a_app, build_stream_invoke
+from fast_a2a_app import a2a_ui, build_a2a_app, build_stream_invoke, mount_a2a
 
 load_dotenv()                                # MUST run before importing the agent
 from agent import agent_card, stream_invoke  # noqa: E402
@@ -375,13 +375,13 @@ app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], all
 @app.get("/health")
 async def health(): return {"status": "ok"}
 
-app.mount("/a2a", build_a2a_app(
+mount_a2a(app, build_a2a_app(
     agent_card=agent_card,
     stream_invoke=build_stream_invoke(stream_invoke),
     history_max_lines=0,                     # set 0 when feeding pydantic-ai history yourself
     # task_store=RedisTaskStore.from_url(REDIS_URL),   # multi-process only
 ))
-app.mount("/", a2a_ui)                       # MUST be mounted AFTER /a2a
+app.mount("/", a2a_ui)                       # chat UI; mount_a2a keeps /a2a and /a2a/ reachable either way
 ```
 
 Boot: `poetry install && poetry run uvicorn main:app --reload --port 8000` → open <http://localhost:8000/>.

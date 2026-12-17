@@ -24,6 +24,7 @@ from fast_a2a_app import (  # noqa: E402
     RedisTaskStore,
     a2a_ui,
     build_a2a_app,
+    mount_a2a,
     build_invoke,
     build_stream_invoke,
 )
@@ -65,8 +66,8 @@ async def health() -> dict:
     return {"status": "ok"}
 
 
-app.mount(
-    "/a2a",
+mount_a2a(
+    app,
     build_a2a_app(
         agent_card=agent_card,
         invoke=build_invoke(invoke),

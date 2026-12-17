@@ -55,6 +55,21 @@ card. See [how-to: authenticated extended card](how-to.md#authenticated-extended
 
 ---
 
+## `mount_a2a(app, a2a_app, path="/a2a")`
+
+Mounts the app from `build_a2a_app` on your FastAPI `app` at `path`, reachable **with and without** the trailing slash.
+Use it instead of `app.mount("/a2a", ...)`: a plain mount only matches `/a2a/...`, so `POST /a2a` gets a redirect, or a
+404 once the chat UI is mounted at `/`. Clients and platforms often post to the bare path (a card `url` without slash, a
+base URL plus `/a2a`). The bare path is served directly, without a redirect, and the order relative to the UI mount does
+not matter.
+
+```python
+mount_a2a(app, build_a2a_app(agent_card=card, stream_invoke=build_stream_invoke(run)))
+app.mount("/", build_a2a_ui())
+```
+
+---
+
 ## `build_invoke(run)`
 
 Wraps any `async (prompt: str) -> str | Artifact` function — or `async (prompt: str, context: RequestContext) -> str | Artifact` — as a non-streaming A2A invoke.
@@ -64,7 +79,7 @@ The framework inspects your function's signature with `inspect.signature` and fo
 ```python
 from a2a.server.agent_execution import RequestContext
 from a2a.types import Artifact
-from fast_a2a_app import build_a2a_app, build_invoke, text_artifact
+from fast_a2a_app import build_a2a_app, build_invoke, mount_a2a, text_artifact
 
 # (1) bare text
 async def echo(prompt: str) -> str:
@@ -78,7 +93,7 @@ async def echo_with_ctx(prompt: str, context: RequestContext) -> str:
 async def multipart(prompt: str) -> Artifact:
     return text_artifact(f"Result for: {prompt}")
 
-app.mount("/a2a", build_a2a_app(agent_card=card, invoke=build_invoke(echo)))
+mount_a2a(app, build_a2a_app(agent_card=card, invoke=build_invoke(echo)))
 ```
 
 ---

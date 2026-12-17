@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.16.1
+
+### Added
+
+- **`mount_a2a(app, a2a_app, path="/a2a")`** mounts an A2A app reachable with and
+  without the trailing slash. A plain `app.mount("/a2a", ...)` only matches `/a2a/...`:
+  `POST /a2a` got a redirect, or a 404 once the chat UI was mounted at `/`, which is
+  what platforms that append `/a2a` to a base URL send. The bare path is served
+  directly, and the order relative to the UI mount no longer matters. Docs and
+  examples use it; `app.mount` keeps working as before.
+
 ## 0.16.0
 
 ### Added

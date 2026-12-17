@@ -24,7 +24,7 @@ history, and the replayable progress log live in one on-disk file
 # main.py (lifespan)
 task_store = await SqliteTaskStore.from_path(TASK_DB_PATH)
 await clean_up_stale_tasks(task_store)          # settle crash-left tasks on boot
-app.mount("/a2a", build_a2a_app(
+mount_a2a(app, build_a2a_app(
     agent_card=agent_card,
     invoke=build_invoke(invoke),
     stream_invoke=build_stream_invoke(stream_invoke),

@@ -53,7 +53,7 @@ async def stream_joke_agent(prompt: str) -> AsyncIterable[str]:
 `main.py` wraps them with the helpers and mounts the app:
 
 ```python
-app.mount("/a2a", build_a2a_app(
+mount_a2a(app, build_a2a_app(
     agent_card=agent_card,
     invoke=build_invoke(run_joke_agent),
     stream_invoke=build_stream_invoke(stream_joke_agent),

@@ -35,6 +35,7 @@ from fastapi.responses import Response  # noqa: E402
 from fast_a2a_app import (  # noqa: E402
     RedisTaskStore,
     build_a2a_app,
+    mount_a2a,
     build_a2a_ui,
     build_invoke,
     build_stream_invoke,
@@ -144,8 +145,8 @@ app.add_api_route("/a2a/images/{image_id}", serve_image, methods=["GET"], tags=[
 # alongside the visual carry-over from the latest generated image.
 # Slash commands are detected against ``context.message`` directly inside the
 # agent, so the history prefix doesn't interfere with command parsing.
-app.mount(
-    "/a2a",
+mount_a2a(
+    app,
     build_a2a_app(
         agent_card=agent_card,
         invoke=build_invoke(invoke),

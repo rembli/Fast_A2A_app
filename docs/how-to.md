@@ -59,11 +59,11 @@ async def stream_invoke(prompt: str): ...
 ```python
 # main.py
 from fastapi import FastAPI
-from fast_a2a_app import a2a_ui, build_a2a_app, build_invoke, build_stream_invoke
+from fast_a2a_app import a2a_ui, build_a2a_app, build_invoke, build_stream_invoke, mount_a2a
 from agent import agent_card, invoke, stream_invoke
 
 app = FastAPI()
-app.mount("/a2a", build_a2a_app(
+mount_a2a(app, build_a2a_app(
     agent_card=agent_card,
     invoke=build_invoke(invoke),
     stream_invoke=build_stream_invoke(stream_invoke),
@@ -493,7 +493,7 @@ File upload is **opt-in**. By default the paperclip button is hidden. Enable it 
 
 ```python
 from fastapi import FastAPI, UploadFile
-from fast_a2a_app import build_a2a_app, build_a2a_ui
+from fast_a2a_app import build_a2a_app, build_a2a_ui, mount_a2a
 
 app = FastAPI()
 
@@ -507,7 +507,7 @@ async def upload(file: UploadFile):
         "filename": file.filename,
     }
 
-app.mount("/a2a", build_a2a_app(...))
+mount_a2a(app, build_a2a_app(...))
 app.mount("/", build_a2a_ui(file_upload_api="/uploads"))
 ```
 
@@ -820,10 +820,10 @@ A third hook, `on_task_recover(task_id, task_store)`, fires when the framework d
 Set `ENTRA_CLIENT_ID` and `ENTRA_TENANT_ID` to turn on the login gate. Leave both unset to run open.
 
 ```python
-from fast_a2a_app import build_a2a_app, build_a2a_ui, auth_ui_kwargs, install_auth
+from fast_a2a_app import auth_ui_kwargs, build_a2a_app, build_a2a_ui, install_auth, mount_a2a
 
 SETTINGS = install_auth(app)                       # bearer gate + /api/auth-config
-app.mount("/a2a", build_a2a_app(..., auth_settings=SETTINGS))
+mount_a2a(app, build_a2a_app(..., auth_settings=SETTINGS))
 app.mount("/", build_a2a_ui(**auth_ui_kwargs(SETTINGS)))
 ```
 
@@ -862,7 +862,7 @@ a richer card, through the JSON-RPC call `GetExtendedAgentCard` (v0.3: `agent/ge
 uses it to read what only members may see, for example the AI Hub reading an agent's owner and access groups.
 
 ```python
-from fast_a2a_app import build_a2a_app, get_caller
+from fast_a2a_app import build_a2a_app, get_caller, mount_a2a
 
 async def members_card(card, context):          # optional: the card for this caller
     if get_caller(context).is_user:
@@ -872,7 +872,7 @@ async def members_card(card, context):          # optional: the card for this ca
 def ai_hub_fields(caller):                      # optional: fields outside the A2A schema
     return {"owner": "team@example.com", "acl": {"groups_use": ["*"]}}
 
-app.mount("/a2a", build_a2a_app(
+mount_a2a(app, build_a2a_app(
     agent_card=card, stream_invoke=...,
     extended_card_modifier=members_card,
     extended_card_extra=ai_hub_fields,
@@ -1086,7 +1086,7 @@ async def lifespan(app):
         await store.close()
         DBOS.destroy(workflow_completion_timeout_sec=30)
 
-app.mount("/a2a", build_a2a_app(
+mount_a2a(app, build_a2a_app(
     agent_card=card,
     stream_invoke=build_stream_invoke(stream_invoke),
     task_store=store,

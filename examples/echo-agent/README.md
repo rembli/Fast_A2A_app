@@ -31,8 +31,8 @@ async def stream_invoke(prompt: str) -> AsyncIterable[str]:
 ```python
 task_store = RedisTaskStore.from_url(REDIS_URL) if REDIS_URL else None
 
-app.mount(
-    "/a2a",
+mount_a2a(
+    app,
     build_a2a_app(
         agent_card=agent_card,
         invoke=build_invoke(invoke),

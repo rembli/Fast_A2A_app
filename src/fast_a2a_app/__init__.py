@@ -9,7 +9,7 @@ Typical usage::
 
     from fastapi import FastAPI
     from a2a.types import AgentCapabilities, AgentCard, AgentInterface
-    from fast_a2a_app import a2a_ui, build_a2a_app, build_invoke, build_stream_invoke
+    from fast_a2a_app import a2a_ui, build_a2a_app, build_invoke, build_stream_invoke, mount_a2a
 
     app = FastAPI()
 
@@ -26,7 +26,7 @@ Typical usage::
         default_output_modes=["text"],
     )
 
-    app.mount("/a2a", build_a2a_app(
+    mount_a2a(app, build_a2a_app(      # /a2a and /a2a/
         agent_card=agent_card,
         invoke=build_invoke(my_agent_fn),
         stream_invoke=build_stream_invoke(my_streaming_agent_fn),
@@ -78,6 +78,7 @@ from .server import (
     build_invoke,
     build_stream_invoke,
     clean_up_stale_tasks,
+    mount_a2a,
     data_artifact,
     document_artifact,
     documents_artifact,
@@ -108,6 +109,7 @@ from .auth import (
 __all__ = [
     # Server
     "build_a2a_app",
+    "mount_a2a",
     "build_invoke",
     "build_stream_invoke",
     "clean_up_stale_tasks",

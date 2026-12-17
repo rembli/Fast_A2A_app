@@ -33,7 +33,7 @@ from collections.abc import AsyncIterable
 
 from fastapi import FastAPI
 from a2a.types import AgentCapabilities, AgentCard, AgentInterface
-from fast_a2a_app import a2a_ui, build_a2a_app, build_stream_invoke
+from fast_a2a_app import a2a_ui, build_a2a_app, build_stream_invoke, mount_a2a
 
 from azure.identity.aio import AzureCliCredential, get_bearer_token_provider
 from openai import AsyncOpenAI
@@ -71,8 +71,8 @@ agent_card = AgentCard(
 
 # Mount the A2A protocol server and the chat UI into your FastAPI app.
 app = FastAPI()
-app.mount(
-    "/a2a",
+mount_a2a(
+    app,
     build_a2a_app(agent_card=agent_card, stream_invoke=build_stream_invoke(stream_chat)),
 )
 app.mount("/", a2a_ui)

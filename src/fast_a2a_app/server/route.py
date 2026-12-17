@@ -89,7 +89,7 @@ from a2a.types import (
 )
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
-from starlette.routing import Route, Router
+from starlette.routing import Mount, Route, Router
 
 from .task_stores import A2ATaskStore, MemoryTaskStore
 from .utils import _current_executor, _current_task_id
@@ -1441,6 +1441,48 @@ def build_a2a_app(
     if extended_card_extra is not None:
         rpc_routes = [_with_extended_card_extra(route, extended_card_extra) for route in rpc_routes]
     return Router(routes=create_agent_card_routes(agent_card) + rpc_routes)
+
+
+class _BarePath:
+    """ASGI app for the mount path without its trailing slash (``/a2a``): serves it
+    as ``/a2a/`` would be, the way :class:`~starlette.routing.Mount` hands a request
+    to the mounted app (``root_path`` grows by the mount path, ``path`` is kept)."""
+
+    def __init__(self, a2a_app, path: str) -> None:
+        self._app = a2a_app
+        self._path = path
+
+    async def __call__(self, scope, receive, send) -> None:
+        root_path = scope.get("root_path", "")
+        child = dict(
+            scope,
+            path=scope["path"] + "/",
+            raw_path=(scope.get("raw_path") or scope["path"].encode()) + b"/",
+            app_root_path=scope.get("app_root_path", root_path),
+            root_path=root_path + self._path,
+        )
+        await self._app(child, receive, send)
+
+
+def mount_a2a(app, a2a_app, path: str = "/a2a") -> None:
+    """Mount an A2A app on ``app`` at ``path``, reachable with and without the
+    trailing slash.
+
+    ``app.mount("/a2a", ...)`` alone only matches ``/a2a/...``: a ``POST /a2a``
+    gets a redirect, or a 404 when the chat UI is mounted at ``/``. Clients and
+    platforms often post to the bare path (a card ``url`` without slash, a base URL
+    plus ``/a2a``), so this serves it directly, without a redirect::
+
+        mount_a2a(app, build_a2a_app(agent_card=card, stream_invoke=...))
+        app.mount("/", build_a2a_ui())
+
+    Both routes go to the front of ``app``'s routes, so the order relative to the
+    UI mount does not matter.
+    """
+    path = "/" + path.strip("/")
+    if path == "/":
+        raise ValueError("mount_a2a needs a path below the root, e.g. '/a2a'")
+    app.router.routes[0:0] = [Route(path, endpoint=_BarePath(a2a_app, path)), Mount(path, app=a2a_app)]
 
 
 def _add_v0_3_interfaces(card: AgentCard) -> None:

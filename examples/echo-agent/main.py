@@ -18,7 +18,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from fast_a2a_app import a2a_ui, build_a2a_app, build_invoke, build_stream_invoke
+from fast_a2a_app import a2a_ui, build_a2a_app, build_invoke, build_stream_invoke, mount_a2a
 from agent import agent_card, invoke, stream_invoke
 
 load_dotenv()
@@ -33,8 +33,8 @@ async def health() -> dict:
     return {"status": "ok"}
 
 
-app.mount(
-    "/a2a",
+mount_a2a(
+    app,
     build_a2a_app(
         agent_card=agent_card,
         invoke=build_invoke(invoke),

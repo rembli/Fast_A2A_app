@@ -38,6 +38,7 @@ from fast_a2a_app import (  # noqa: E402
     SqliteTaskStore,
     auth_ui_kwargs,
     build_a2a_app,
+    mount_a2a,
     build_a2a_ui,
     build_invoke,
     build_stream_invoke,
@@ -58,8 +59,8 @@ async def lifespan(app: FastAPI):
     await clean_up_stale_tasks(task_store)
 
     # 3) Mount the A2A server on the persistent store.
-    app.mount(
-        "/a2a",
+    mount_a2a(
+        app,
         build_a2a_app(
             agent_card=agent_card,
             invoke=build_invoke(invoke),
