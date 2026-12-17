@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.17.0
+
+### Added
+
+- **Business agents (AI Hub Agent Library contract).** `mount_business_agents(app, a2a, BusinessAgents(...))` lets
+  people create configured copies of an agent, each with its own card, owner, access groups and A2A endpoint at
+  `/{id}/a2a`. The agent declares only the JSON Schema of its config, an optional `validate(value, caller)` hook and
+  the default owner and ACL. The framework serves the rest:
+  - the schema at `/.well-known/business-config-schema.json` (also below `/a2a/` and `/{id}/a2a/`), and the public
+    cards and health at the root and at `/{id}/.well-known/...`;
+  - `GET` / `POST` / `DELETE /{id}` and `GET /{id}/business-config.json`, with merge rules, skill selection,
+    `ETag` / `If-Match` and 409 on a lost race;
+  - the per-business-agent A2A endpoints, cached by version, and `url`, `owner` and `acl` on every extended card.
+- **Chat commands** `/create`, `/config`, `/settings`, `/delete`, `/agents`, on the same service as the routes.
+  `BusinessAgents(commands=False)` turns them off.
+- **`get_business_agent(context)` / `current_business_agent()`**: the active business agent (`id`, `config` with schema
+  defaults, `owner`, `acl`, `card`), or `None` on the foundational endpoint.
+- **Config stores on the task store's database**: `MemoryConfigStore`, `SqliteConfigStore` (same connection and writer
+  lock), `PostgresConfigStore`, `RedisConfigStore`, `MongoConfigStore`, the `ConfigStore` protocol and
+  `config_store_for(task_store)`. The task stores expose their connection read-only for this (`SqliteTaskStore.connection`
+  / `.write_lock`, `PostgresTaskStore.pool`, `RedisTaskStore.client`, `MongoTaskStore.database`).
+- **Access control** from owner, `admins`, `admin_roles` and the ACL groups (`groups` claim of the token, or a
+  `groups=` resolver). Users above Entra's group overage limit carry no `groups` claim; they are matched only by
+  owner, `"*"` and admin role.
+- **`A2AApp`**: `build_a2a_app` now returns this `Router` subclass. It keeps its build arguments and task store
+  (`variant(**overrides)`, `adopt(other)`). It still works everywhere a `Router` did.
+- The bearer gate reads a path policy that `mount_business_agents` registers. The schema, cards and health are public.
+  The Library management routes accept tenant tokens of any audience, of an app or a user (never anonymous). A
+  business agent's endpoint is treated like `/a2a`.
+- Example `examples/business-agent` (SQLite, no API key). New dependency: `jsonschema`.
+
+### Notes
+
+- With the default `MemoryTaskStore` business agents live in memory and are lost on restart; use SQLite, Postgres,
+  Redis or Mongo in production.
+
 ## 0.16.1
 
 ### Added

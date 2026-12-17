@@ -14,6 +14,7 @@ Task-oriented recipes. For the full surface of each function, see the [API refer
 - [UI rendering conventions](#ui-rendering-conventions)
 - [Lifecycle hooks](#lifecycle-hooks)
 - [Authenticated extended agent card](#authenticated-extended-agent-card)
+- [Business agents](#business-agents)
 - [Choosing a task store](#choosing-a-task-store)
 - [Durable agent execution](#durable-agent-execution)
 - [Debug mode](#debug-mode)
@@ -891,6 +892,137 @@ this call too:
 ```bash
 A2A_EXTENDED_CARD_ANY_AUDIENCE=false
 ```
+
+---
+
+## Business agents
+
+The AI Hub lets people create **business agents** from a foundational agent: a stored configuration with its own card,
+owner, access groups and A2A endpoint at `{base}/{id}/a2a`. A team gets "the task agent for project X" without
+deploying anything. The AI Hub drives this through the Agent Library contract. `mount_business_agents` serves that
+contract for you; the agent declares only what is specific to it.
+
+```python
+from fast_a2a_app import (BusinessAgents, ConfigError, SqliteTaskStore, build_a2a_app, build_invoke,
+                          get_business_agent, mount_a2a, mount_business_agents)
+
+SCHEMA = {
+    "type": "object",
+    "properties": {
+        "project": {"type": "string", "title": "Project"},
+        "level": {"type": "integer", "default": 2, "minimum": 1, "maximum": 5},
+    },
+    "required": ["project"],
+}
+
+async def check(value, caller):                  # optional, after the schema check
+    if not await project_exists(value["project"]):
+        raise ConfigError(f"Project {value['project']} is not available to the agent.")
+    return value                                 # the value to store (may be normalized)
+
+async def run(prompt, context):
+    agent = get_business_agent(context)          # None on the foundational endpoint (/a2a)
+    project = agent.config["project"] if agent else DEFAULT_PROJECT
+    ...
+
+store = await SqliteTaskStore.from_path("data/a2a.db")
+a2a = build_a2a_app(agent_card=card, invoke=build_invoke(run), task_store=store)
+mount_a2a(app, a2a)
+mount_business_agents(app, a2a, BusinessAgents(
+    schema=SCHEMA,
+    validate=check,
+    owner="team@example.com",                    # owner of the foundational agent
+    acl={"groups_manage": ["<group id>"], "groups_use": ["*"], "groups_see": ["*"]},
+    admin_roles=("Library.Admin",),              # app roles that manage every business agent
+))
+```
+
+That is all. The agent now serves:
+
+| Route | What | Who |
+|---|---|---|
+| `GET /.well-known/business-config-schema.json` (also below `/a2a/` and `/{id}/a2a/`) | the schema: the form the AI Hub renders | everyone |
+| `GET /.well-known/agent.json`, `/{id}/.well-known/agent.json` (+ `agent-card.json`) | public cards; `url` is `{base}` or `{base}/{id}` | everyone |
+| `GET /.well-known/health`, `/{id}/.well-known/health` | health | everyone |
+| `POST /{id}` | create (201 + `Location`) or update (200) from `extendedAgentCard`, `agentCard`, `businessConfig` | create: any signed-in caller; update: owner / `groups_manage` |
+| `GET /{id}`, `GET /{id}/business-config.json` | the resource (cards and config), with an `ETag` | owner / `groups_manage` |
+| `DELETE /{id}` | delete the business agent | owner / `groups_manage` |
+| `/{id}/a2a` | the business agent's A2A endpoint; its extended card carries `url`, `owner`, `acl` | `groups_use` (`groups_see` for the extended card) |
+
+The foundational `/a2a` keeps working as before, and its extended card now carries the owner and ACL too.
+
+### Reading the business agent in agent code
+
+`get_business_agent(context)` returns a `BusinessAgent` with `id`, `config` (the stored value over the schema defaults),
+`owner`, `acl`, `card` and the stored `record`. In tools and helpers without a context, use `current_business_agent()`.
+Both return `None` on the foundational endpoint.
+
+### Chat commands
+
+People can also manage business agents from the chat. These commands are answered before your `invoke` runs:
+
+| Command | Where | Who |
+|---|---|---|
+| `/create <id> [key=value ...]` | foundational endpoint | any signed-in caller; becomes the owner |
+| `/config [<id>]` | anywhere | `groups_see`; defaults are marked |
+| `/settings <key> [value]` | the business agent's endpoint | owner / `groups_manage`; no value resets to the default |
+| `/delete <id>` | foundational endpoint | owner / `groups_manage` |
+| `/agents` | foundational endpoint | lists what the caller may see |
+
+They go through the same checks as the HTTP routes. Values are converted to the type the schema declares
+(`level=3` is an integer, `notify=yes` a boolean). Any other message, including `/help` and your own commands, reaches
+your agent unchanged; the text for your help is in `fast_a2a_app.business.commands.HELP`. Turn the commands off with
+`BusinessAgents(commands=False)`.
+
+### Where business agents are stored
+
+In a **config store on the task store's database**: the same SQLite file, Postgres pool, Redis client or Mongo database.
+No second database is needed. `mount_business_agents` builds it from the A2A app's task store; pass `config_store=` to
+keep them elsewhere (any object implementing `ConfigStore`).
+
+With the default `MemoryTaskStore`, business agents live in memory and **are lost on every restart**. That is fine for
+tests and demos. In production use `SqliteTaskStore` (one replica with a volume), or Postgres, Redis or Mongo.
+
+### Access control
+
+- **Who checks what.** With sign-in on (`install_auth`), the Library routes accept tenant tokens of any audience, of an
+  app or a user, because the AI Hub forwards its own users' tokens. Signature, issuer and expiry are verified as
+  always. The business agents' A2A endpoints follow the agent's normal caller policy (`A2A_CALLERS`).
+- **Order of checks.** The owner always passes; then `admins` (e-mails) and `admin_roles` (app roles on the token); then
+  the ACL. `groups_manage` implies use and see, and `groups_use` implies see. `"*"` matches every caller the gate
+  admitted. Managing always needs a signed-in caller.
+- **Where the ACL comes from.** A business agent's ACL is its own, falling back per key to the `BusinessAgents.acl`
+  defaults. Group membership comes from the token's `groups` claim.
+- **Large groups.** A user in more groups than Entra puts into a token (about 200) gets no `groups` claim. Such a user
+  is matched only by owner, `"*"` and admin role. Pass `groups=` (a resolver such as a Microsoft Graph lookup) to cover
+  them.
+
+With sign-in off, every check passes. That is for local development only.
+
+### Ids
+
+An id is one path segment: letters, digits, `-` and `_`, up to 128 characters (UUIDs fit). Paths of the agent itself
+are never ids: `a2a`, `.well-known`, `api`, `health`, `ready`, `docs`, `redoc`, `openapi.json`, `uploads`, `sandbox`,
+`static`, `assets`, `default`, and the first segment of every other route of the app (e.g. `/metrics`). Ids with a dot
+never match, so the chat UI's files stay reachable.
+
+### Under the hood
+
+- **Updates.** Card fields replace, ACL lists merge per key, and the config value is replaced as a whole and validated
+  again. `agentCard` takes `name`, `description`, `iconUrl`, `skills` (a selection of the foundational catalogue by id;
+  skills tagged `default` cannot be deselected), `capabilities.streaming` / `capabilities.extensions`,
+  `defaultInputModes` / `defaultOutputModes`, and `url` (only as a check of the derived URL).
+- **Concurrency.** Every record has a version. `GET` returns it as `ETag`, and `POST` / `DELETE` honour `If-Match`. A
+  write that lost a race gets 409 and never overwrites the winner, also across replicas.
+- **Per-agent endpoints.** Each business agent's A2A app is built from the same `build_a2a_app` arguments with its own
+  card, and cached by version. Every request reads the record, so a change made on another replica is served from
+  the next request on.
+- **Base URL.** Cards use `BusinessAgents.base_url`, else the foundational card's interface URL without `/a2a`, else
+  the request's own base URL.
+- **Route order.** The routes go to the front of the app, so `mount_business_agents` may be called before or after
+  `mount_a2a`, and before the chat UI is mounted at `/`.
+
+The [`business-agent` example](../examples/business-agent/) runs all of this on SQLite without an API key.
 
 ---
 

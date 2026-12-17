@@ -135,6 +135,11 @@ class PostgresTaskStore(TaskStore):
         self._schema_ready = False
         log.info("PostgresTaskStore initialized")
 
+    @property
+    def pool(self) -> asyncpg.Pool:
+        """The ``asyncpg`` pool, for components that share this database (the config store)."""
+        return self._pool
+
     @classmethod
     async def from_dsn(cls, dsn: str) -> "PostgresTaskStore":
         """Build a ``PostgresTaskStore`` from a Postgres DSN and create tables."""

@@ -496,10 +496,12 @@ class RequireAuthMiddleware:
     wrapping, so SSE on ``/a2a`` streams unimpeded.
     """
 
-    def __init__(self, app, settings: OIDCSettings, bearer, extended_card_bearer=None) -> None:
+    def __init__(self, app, settings: OIDCSettings, bearer, extended_card_bearer=None, platform_bearer=None) -> None:
         self.app = app
         # Validates any-audience tokens for the extended-card call (None: off).
         self._extended_card_bearer = extended_card_bearer
+        # Validates any-audience tenant tokens on business-agent management paths (mount_business_agents).
+        self._platform_bearer = platform_bearer
         self._settings = settings
         self._public_paths = settings.public_paths
         self._api_prefixes = settings.api_prefixes
@@ -519,6 +521,15 @@ class RequireAuthMiddleware:
         path = scope.get("path", "")
         if path in self._public_paths:
             await self.app(scope, receive, send)
+            return
+        # Paths registered by mount_business_agents: public Library documents, platform management, or
+        # a business agent's A2A endpoint (treated like an API prefix).
+        policy = _path_policy(scope)
+        if policy == "public":
+            await self.app(scope, receive, send)
+            return
+        if policy == "platform":
+            await self._platform(scope, receive, send)
             return
         # The A2A agent card is a public discovery document (spec convention):
         # let anonymous callers fetch it so they can learn the agent before
@@ -559,7 +570,7 @@ class RequireAuthMiddleware:
             return
         # No or invalid token. Anonymous callers are admitted on the API surfaces
         # only when the agent says so (the network is then the trust boundary).
-        if self._accept_anonymous and path.startswith(self._api_prefixes):
+        if self._accept_anonymous and (path.startswith(self._api_prefixes) or policy == "api"):
             if token:
                 log.info("bearer rejected; admitted anonymously because this agent accepts anonymous callers")
             self._admit(scope, Caller.anonymous())
@@ -567,6 +578,20 @@ class RequireAuthMiddleware:
             return
         response = Response(status_code=401, headers=self._challenge_headers())
         await response(scope, receive, send)
+
+    async def _platform(self, scope, receive, send) -> None:
+        """Business-agent management: a verified tenant token (this app's audience or any other) of
+        an app or a user. The routes check owner and ACL themselves."""
+        token = _bearer_token(scope)
+        claims = await self._bearer.validate(token) if token else None
+        if claims is None and token:
+            validator = self._platform_bearer or self._extended_card_bearer
+            claims = await validator.validate(token) if validator is not None else None
+        if claims is None:
+            await Response(status_code=401, headers=self._challenge_headers())(scope, receive, send)
+            return
+        self._admit(scope, Caller.from_claims(claims, token))
+        await self.app(scope, receive, send)
 
     @staticmethod
     def _admit(scope, caller: Caller) -> None:
@@ -590,6 +615,13 @@ class RequireAuthMiddleware:
         if self._discovery_url:
             parts.append(f'authorization_uri="{self._discovery_url}"')
         return {"WWW-Authenticate": "Bearer " + ", ".join(parts)}
+
+
+def _path_policy(scope) -> str | None:
+    """What :func:`~fast_a2a_app.mount_business_agents` registered for this path, if anything."""
+    state = getattr(scope.get("app"), "state", None)
+    policy = getattr(state, "fast_a2a_path_policy", None) if state is not None else None
+    return policy(scope) if policy is not None else None
 
 
 def jsonrpc_method(body: bytes) -> str | None:
@@ -699,12 +731,15 @@ def install_auth(app: FastAPI, *, settings: OIDCSettings | None = None) -> OIDCS
         log.info("install_auth: admitted callers: %s", ", ".join(sorted(settings.callers)))
         if settings.accepts_anonymous:
             log.info("install_auth: API prefixes admit anonymous callers — the network is the trust boundary")
+        # Tenant tokens of any audience: business-agent management (always) and, unless turned off, the
+        # extended-card call. Signature, issuer and expiry are verified as for every token.
+        platform_bearer = BearerValidator(settings.discovery_url, settings.client_id or "", accept_any_audience=True)
         extended_card_bearer = None
         if settings.extended_card_any_audience:
             log.info("install_auth: the extended-card call accepts tenant tokens of any audience")
-            extended_card_bearer = BearerValidator(settings.discovery_url, settings.client_id or "", accept_any_audience=True)
+            extended_card_bearer = platform_bearer
         app.add_middleware(RequireAuthMiddleware, settings=settings, bearer=bearer,
-                           extended_card_bearer=extended_card_bearer)
+                           extended_card_bearer=extended_card_bearer, platform_bearer=platform_bearer)
     return settings
 
 

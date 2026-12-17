@@ -18,6 +18,7 @@ The [Agent2Agent (A2A) protocol](https://a2a-protocol.org/) is HTTP for AI agent
 - 🧩 **Typed-artifact widgets you can extend.** Drop a `<TAG>.py` + `<TAG>.js` pair to add a new chat widget; built-ins ship `TABLE`, `PROMPT_SUGGESTIONS`, and `MAP` (Leaflet).
 - 📡 **Real protocol, not a mock.** Streaming SSE, multi-turn history, cross-instance cancel, reload recovery, agent-card discovery — built on `a2a-sdk` 1.0.x.
 - 🔐 **Optional Entra sign-in, one call.** `install_auth(app)` adds a bearer-token gate and the chat UI signs users in with MSAL.js (SPA flow, no client secret). `A2A_CALLERS` says who may call: `anonymous`, `app` (managed identity / client credentials) and/or `user` (signed-in or on-behalf-of); the agent card advertises exactly that, and `get_caller(context)` tells your agent which service and which user is calling. Off by default; on when you set `ENTRA_CLIENT_ID` and `ENTRA_TENANT_ID`.
+- 🏢 **Business agents for the AI Hub, one call.** `mount_business_agents(app, a2a, BusinessAgents(schema=...))` serves the Agent Library contract: people create configured copies of your agent (own card, owner, access groups, endpoint at `/{id}/a2a`) over HTTP or with `/create` in the chat, stored on the task store's database. Your code reads the active one with `get_business_agent(context)`.
 - 💾 **Pluggable persistence.** In-process `MemoryTaskStore` (default), single-file `SqliteTaskStore` (survives restarts, no server), or `Redis` / `Mongo` / `Postgres` for a horizontally scaled fleet.
 
 ---
@@ -116,11 +117,12 @@ A **Debug** tab in the chat UI surfaces full task state, JSON-RPC request/respon
 | [Image Creator](examples/image-creator/README.md) | Multi-tool agent: image generation, web search, fullscreen viewer, prompt suggestions, in-agent slash commands | Azure OpenAI |
 | [Holiday Planner](examples/holiday-planner/README.md) | Pydantic-ai agent with tools, live progress, **interactive map** of suggested destinations, artifact-aware quick-reply pills (click a destination to advance) | Azure OpenAI |
 | [Secure Agent](examples/secure-agent/README.md) | Pydantic-ai agent behind **OIDC / Microsoft Entra sign-in** with a persistent **SQLite task store** and the signed-in user's name in the UI | Azure OpenAI |
+| [Business Agent](examples/business-agent/README.md) | **Business agents** (AI Hub Agent Library): config schema, validate hook, `/create` / `/settings`, one endpoint per business agent, stored in SQLite | No |
 
 
 Every example follows the same two-file layout: `agent.py` owns the `agent_card`, `invoke` / `stream_invoke`, and any tools or prompts; `main.py` is a thin FastAPI composition root that imports them and calls `build_a2a_app`. Keeping the AgentCard next to the agent functions means the agent's metadata, skills, and behaviour live together.
 
-The first three examples (Echo Agent, Echo Multipart, Joke Agent) run on the in-process `MemoryTaskStore` and need no external service. Image Creator and Holiday Planner opt into Redis when `REDIS_URL` is set (and fall back to memory otherwise). Secure Agent uses the single-file `SqliteTaskStore` and adds optional Microsoft Entra sign-in — set `ENTRA_CLIENT_ID` and `ENTRA_TENANT_ID` to turn the login gate on, or leave them unset to run open.
+The first three examples (Echo Agent, Echo Multipart, Joke Agent) run on the in-process `MemoryTaskStore` and need no external service. Image Creator and Holiday Planner opt into Redis when `REDIS_URL` is set (and fall back to memory otherwise). Secure Agent uses the single-file `SqliteTaskStore` and adds optional Microsoft Entra sign-in — set `ENTRA_CLIENT_ID` and `ENTRA_TENANT_ID` to turn the login gate on, or leave them unset to run open. Business Agent keeps tasks and business agents in one SQLite file and runs open unless the same two variables are set.
 
 ### Running an example with Poetry
 

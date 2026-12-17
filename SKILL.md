@@ -403,6 +403,13 @@ Boot: `poetry install && poetry run uvicorn main:app --reload --port 8000` → o
 | `task_store`        | `MemoryTaskStore`    | pass `RedisTaskStore.from_url(...)` / `Mongo` / `Postgres` for multi-process |
 | `debug`             | `False`              | dev only — surfaces tracebacks in UI failure messages                |
 
+**Business agents (AI Hub Agent Library).** When the agent should be configurable per team/project in the AI Hub,
+do not hand-write Library routes. Declare a JSON Schema and call
+`mount_business_agents(app, a2a, BusinessAgents(schema=..., validate=..., owner=..., acl=...))` next to
+`mount_a2a(app, a2a)`; read the active configuration with `get_business_agent(context)` (`None` on `/a2a`). Use a
+persistent task store (SQLite / Postgres / Redis / Mongo): with `MemoryTaskStore` business agents are lost on restart.
+See `docs/how-to.md#business-agents` and `examples/business-agent`.
+
 ---
 
 ## Multi-turn / HITL essentials
@@ -467,6 +474,7 @@ In-repo, ordered by complexity:
 - [examples/joke-agent](examples/joke-agent/agent.py) — raw Azure OpenAI SDK, no agent framework.
 - [examples/holiday-planner](examples/holiday-planner/agent.py) — full pydantic-ai pattern: `Agent[AgentDeps]`, `@tool`/`@tool_plain`, `MAP` artifact, message-history adapter.
 - [examples/image-creator](examples/image-creator/agent.py) — pydantic-ai + uploads + slash commands + `RequestContext` parsing + multi-step tool plans.
+- [examples/business-agent](examples/business-agent/agent.py) — business agents: config schema, `validate`, `get_business_agent`, SQLite store.
 
 In-repo examples share the parent project's `pyproject.toml` — run `poetry install` at the repo root, then `cd examples/<name> && poetry run uvicorn main:app --reload`.
 

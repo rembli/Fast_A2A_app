@@ -251,6 +251,9 @@ class CallerAwareServerCallContextBuilder(DefaultServerCallContextBuilder):
         context = super().build(request)
         caller = request.scope.get("state", {}).get("caller")
         context.state["caller"] = caller if isinstance(caller, Caller) else Caller.anonymous()
+        business_agent = request.scope.get("state", {}).get("business_agent")
+        if business_agent is not None:  # set by mount_business_agents on /{id}/a2a
+            context.state["business_agent"] = business_agent
         return context
 
 
@@ -1252,6 +1255,13 @@ async def clean_up_stale_tasks(
     return stale
 
 
+_BUILD_PARAMS = (
+    "agent_card", "invoke", "stream_invoke", "system_prompt", "history_max_lines", "prompt_builder",
+    "on_task_start", "on_task_cancel", "on_task_recover", "task_store", "auth_settings",
+    "extended_agent_card", "extended_card_modifier", "extended_card_extra", "enable_v0_3_compat", "debug",
+)
+
+
 def build_a2a_app(
     *,
     agent_card: AgentCard,
@@ -1393,6 +1403,7 @@ def build_a2a_app(
     # Operate on a copy — the author's own card object stays untouched.
     from ..auth import apply_agent_card_security
 
+    build_kwargs = {k: v for k, v in locals().items() if k in _BUILD_PARAMS}
     enriched_card = type(agent_card)()
     enriched_card.CopyFrom(agent_card)
     agent_card = apply_agent_card_security(enriched_card, auth_settings)
@@ -1415,6 +1426,7 @@ def build_a2a_app(
         history_max_lines=history_max_lines,
     )
     resolved_store: A2ATaskStore = task_store or MemoryTaskStore()
+    build_kwargs["task_store"] = resolved_store  # variants share the store (and the default memory store)
     executor = ConfigurableAgentExecutor(
         invoke=invoke,
         prompt_builder=resolved_prompt_builder,
@@ -1440,7 +1452,30 @@ def build_a2a_app(
     )
     if extended_card_extra is not None:
         rpc_routes = [_with_extended_card_extra(route, extended_card_extra) for route in rpc_routes]
-    return Router(routes=create_agent_card_routes(agent_card) + rpc_routes)
+    return A2AApp(create_agent_card_routes(agent_card) + rpc_routes, build_kwargs=build_kwargs, task_store=resolved_store)
+
+
+class A2AApp(Router):
+    """What :func:`build_a2a_app` returns: the ASGI app of one agent endpoint.
+
+    It remembers how it was built, so the framework can build a sibling that differs only in a few
+    arguments (:meth:`variant`, e.g. another card for a business agent), and it keeps the resolved
+    ``task_store`` (variants share it).
+    """
+
+    def __init__(self, routes, *, build_kwargs: dict, task_store: A2ATaskStore) -> None:
+        super().__init__(routes=routes)
+        self.build_kwargs = build_kwargs
+        self.task_store = task_store
+
+    def variant(self, **overrides) -> "A2AApp":
+        """A new app built with this app's arguments, ``overrides`` replacing some of them."""
+        return build_a2a_app(**{**self.build_kwargs, **overrides})
+
+    def adopt(self, other: "A2AApp") -> None:
+        """Serve ``other``'s endpoint from now on, in place (mounts that point at this app keep working)."""
+        self.routes[:] = other.routes
+        self.build_kwargs = other.build_kwargs
 
 
 class _BarePath:
@@ -1482,7 +1517,10 @@ def mount_a2a(app, a2a_app, path: str = "/a2a") -> None:
     path = "/" + path.strip("/")
     if path == "/":
         raise ValueError("mount_a2a needs a path below the root, e.g. '/a2a'")
-    app.router.routes[0:0] = [Route(path, endpoint=_BarePath(a2a_app, path)), Mount(path, app=a2a_app)]
+    front = 0  # routes of mount_business_agents stay in front (they serve paths below the mount, e.g. the schema)
+    while front < len(app.router.routes) and getattr(app.router.routes[front], "_fast_a2a_business", False):
+        front += 1
+    app.router.routes[front:front] = [Route(path, endpoint=_BarePath(a2a_app, path)), Mount(path, app=a2a_app)]
 
 
 def _add_v0_3_interfaces(card: AgentCard) -> None:

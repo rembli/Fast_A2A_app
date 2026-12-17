@@ -64,6 +64,11 @@ class RedisTaskStore(TaskStore):
         self._r = client
         log.info("RedisTaskStore initialized")
 
+    @property
+    def client(self) -> aioredis.Redis:
+        """The Redis client, for components that share this database (the config store)."""
+        return self._r
+
     @classmethod
     def from_url(cls, url: str) -> "RedisTaskStore":
         """Build a ``RedisTaskStore`` from a Redis URL.

@@ -129,6 +129,16 @@ class SqliteTaskStore(TaskStore):
         ] = {}
         log.info("SqliteTaskStore initialized")
 
+    @property
+    def connection(self) -> aiosqlite.Connection:
+        """The ``aiosqlite`` connection, for components that share this database (the config store)."""
+        return self._db
+
+    @property
+    def write_lock(self) -> asyncio.Lock:
+        """The lock every writer on :attr:`connection` holds (SQLite allows one writer)."""
+        return self._lock
+
     @classmethod
     async def from_path(cls, path: str) -> "SqliteTaskStore":
         """Build a ``SqliteTaskStore`` from a database file path and create tables.

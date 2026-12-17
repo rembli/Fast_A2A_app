@@ -90,6 +90,11 @@ class MongoTaskStore(TaskStore):
         self._indexes_ready = False
         log.info("MongoTaskStore initialized (database=%s)", database_name)
 
+    @property
+    def database(self) -> AsyncIOMotorDatabase:
+        """The Mongo database, for components that share it (the config store)."""
+        return self._db
+
     @classmethod
     async def from_uri(
         cls,

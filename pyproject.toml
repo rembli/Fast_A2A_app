@@ -48,6 +48,7 @@ dependencies = [
     "folium (>=0.20.0,<0.21.0)",
     "hatch (>=1.16.5,<2.0.0)",
     "joserfc (>=1.6.0,<2.0.0)",
+    "jsonschema (>=4.23,<5)",
 ]
 
 [project.urls]
@@ -87,3 +88,9 @@ target-version = "py311"
 [tool.mypy]
 python_version = "3.11"
 strict = true
+
+[dependency-groups]
+dev = [
+    "pytest (>=9.2.0,<10.0.0)",
+    "pytest-asyncio (>=1.5.0,<2.0.0)"
+]

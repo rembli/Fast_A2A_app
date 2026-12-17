@@ -5,7 +5,9 @@ Every public symbol exported from `fast_a2a_app`. For task-oriented examples (pr
 ```python
 from fast_a2a_app import (
     # Server
-    build_a2a_app, build_invoke, build_stream_invoke,
+    build_a2a_app, mount_a2a, build_invoke, build_stream_invoke,
+    # Business agents (AI Hub Agent Library)
+    mount_business_agents, BusinessAgents, get_business_agent, current_business_agent, ConfigError,
     # UI
     a2a_ui, build_a2a_ui,
     # Embedded artifact primitives
@@ -29,7 +31,7 @@ from fast_a2a_app import (
 
 ## `build_a2a_app(...)`
 
-Assembles a Starlette ASGI app implementing the A2A protocol. Mount it at any path prefix.
+Assembles a Starlette ASGI app implementing the A2A protocol (an [`A2AApp`](#a2aapp)). Mount it with `mount_a2a`.
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
@@ -397,6 +399,80 @@ app.mount("/", build_a2a_ui(**auth_ui_kwargs(SETTINGS)))
 ```
 
 The browser signs in with MSAL.js (SPA flow, no client secret) and sends the ID token as the bearer. Backend callers that share the login send the same token. The app registration must list the origin root as a **Single-page application** redirect URI.
+
+---
+
+## Business agents
+
+See [how-to: business agents](how-to.md#business-agents) for the why and a walkthrough.
+
+### `mount_business_agents(app, a2a, settings, *, config_store=None, path="/a2a", auth_settings=None)`
+
+Serves the AI Hub Agent Library contract and one A2A endpoint per business agent at `/{id}/a2a`. Returns the
+`BusinessAgentService` (the same service the routes and chat commands use).
+
+| Parameter | Description |
+|---|---|
+| `app` | your FastAPI app; the routes go to the front of its routes |
+| `a2a` | the `A2AApp` from `build_a2a_app` (the foundational agent). Its endpoint is updated in place: chat commands, `get_business_agent`, owner and ACL on its extended card |
+| `settings` | `BusinessAgents` |
+| `config_store` | where business agents are kept; default `config_store_for(a2a.task_store)` |
+| `path` | where the foundational agent is mounted (its schema copy and reserved id) |
+| `auth_settings` | `OIDCSettings`; default the settings `install_auth` resolved. With sign-in off every access check passes |
+
+### `BusinessAgents`
+
+| Field | Default | Description |
+|---|---|---|
+| `schema` | empty object schema | JSON Schema of `business_config_value`: the AI Hub's form, the validation, the defaults |
+| `validate` | `None` | `validate(value, caller) -> value`, sync or async; runs after the schema check; raise `ConfigError` to refuse |
+| `owner` | `""` | owner of the foundational agent and of business agents created without a signed-in user |
+| `acl` | manage `[]`, use `["*"]`, see `["*"]` | default `groups_manage` / `groups_use` / `groups_see`; a business agent's own ACL overrides it per key |
+| `admins` | `()` | e-mails that manage every business agent |
+| `admin_roles` | `()` | app roles on the token that manage every business agent (e.g. the AI Hub's service principal) |
+| `groups` | token `groups` claim | `groups(caller) -> iterable of group ids`, sync or async |
+| `commands` | `True` | serve `/create`, `/config`, `/settings`, `/delete`, `/agents` |
+| `base_url` | derived | public base URL; default the foundational card's interface URL without `/a2a`, else the request's |
+| `max_agents` | `None` | optional cap on the number of business agents |
+
+### `get_business_agent(context)` and `current_business_agent()`
+
+The `BusinessAgent` a request runs as, or `None` on the foundational endpoint. `get_business_agent` takes the A2A
+`RequestContext`; `current_business_agent` works anywhere inside `invoke` / `stream_invoke` (tools, helpers, spawned
+tasks).
+
+`BusinessAgent` fields: `id`, `config` (stored value over the schema defaults), `owner`, `acl`, `card` (public card
+JSON), `record` (`BusinessAgentRecord`).
+
+### `ConfigError`
+
+Raise it from `validate` to refuse a value; the message goes to the caller (HTTP 400, or the chat reply).
+
+### Config stores
+
+`ConfigStore` is the protocol: `get(id)`, `list()`, `put(record, *, expected_version)` (`None` = create-if-absent;
+raises `VersionConflict` on a lost race), `delete(id, *, expected_version=None)`. Records are
+`BusinessAgentRecord(id, business_config_value, agent_card, extended_card, version, created_at, created_by, updated_at,
+updated_by)` and never expire.
+
+`config_store_for(task_store)` returns the config store on the task store's database:
+
+| Task store | Config store | Where |
+|---|---|---|
+| `MemoryTaskStore` (or none) | `MemoryConfigStore` | a dict: **lost on restart** |
+| `SqliteTaskStore` | `SqliteConfigStore` | table `a2a_business_agents`, same connection and writer lock |
+| `PostgresTaskStore` | `PostgresConfigStore` | table `a2a_business_agents` (jsonb), same pool |
+| `RedisTaskStore` | `RedisConfigStore` | hash `a2a:business_agent:{id}` + set `a2a:business_agents` |
+| `MongoTaskStore` | `MongoConfigStore` | collection `business_agents` |
+
+Each can also be built on its own: `SqliteConfigStore.from_path(...)`, `PostgresConfigStore.from_dsn(...)`,
+`RedisConfigStore.from_url(...)`, `MongoConfigStore.from_uri(...)`.
+
+### `A2AApp`
+
+What `build_a2a_app` returns: a Starlette `Router` that also keeps its `build_kwargs` and `task_store`.
+`variant(**overrides)` builds a sibling with some arguments replaced; `adopt(other)` serves `other`'s endpoint in place.
+`mount_business_agents` uses both; agent code rarely needs them.
 
 ---
 

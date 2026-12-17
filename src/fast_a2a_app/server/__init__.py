@@ -16,6 +16,7 @@ from .artifacts import (
 from .route import (
     bind_executor,
     build_a2a_app,
+    A2AApp,
     mount_a2a,
     build_invoke,
     build_stream_invoke,
@@ -40,6 +41,7 @@ __all__ = [
     # App factory
     "build_a2a_app",
     "mount_a2a",
+    "A2AApp",
     # Startup recovery helper
     "clean_up_stale_tasks",
     # Recovery-side ContextVar binding (re-binds report_progress)
