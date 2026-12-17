@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.16.0
+
+### Added
+
+- **Authenticated extended agent card.** `build_a2a_app` serves the A2A call that
+  returns a richer card to authenticated callers: `GetExtendedAgentCard` (v1) and
+  `agent/getAuthenticatedExtendedCard` (v0.3). It is on when any of these is given,
+  and the public card then advertises `capabilities.extendedAgentCard`:
+  - `extended_agent_card`: the extended card (defaults to the public card);
+  - `extended_card_modifier(card, context)`: async, returns the card for this call
+    (`get_caller(context)` says who asks);
+  - `extended_card_extra(caller)`: sync or async, returns fields merged into the
+    JSON result on top of the card, for platform fields outside the A2A schema
+    (e.g. the AI Hub's `owner` and `acl`).
+  For a v0.3 call the card needs an interface a v0.3 client can use; each JSON-RPC
+  interface of the extended card gets a `0.3` twin (same URL) unless the card
+  declares a legacy interface already.
+- **`A2A_EXTENDED_CARD_ANY_AUDIENCE`** (`OIDCSettings.extended_card_any_audience`):
+  the gate accepts a tenant token of any audience (signature, issuer and expiry
+  still verified) for the extended-card call only. For platforms that read the card
+  with their users' tokens. **On by default** (`false` pins the audience for this call
+  too); every other call keeps the pinned audience.
+- `EXTENDED_CARD_METHODS`; `fast_a2a_app.auth.jsonrpc_method(body)`.
+
+### Changed
+
+- **The JSON-RPC endpoint also serves the A2A v0.3 method names** (`message/send`,
+  `tasks/get`, ...), translated by the SDK. v1 calls are unchanged. Turn off with
+  `build_a2a_app(enable_v0_3_compat=False)`.
+
 ## 0.15.0
 
 ### Added

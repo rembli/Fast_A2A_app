@@ -103,6 +103,11 @@ _DEFAULT_API_PREFIXES = ("/a2a", "/api/", "/uploads", "/sandbox")
 _AGENT_CARD_SUFFIX = AGENT_CARD_WELL_KNOWN_PATH
 
 
+# The JSON-RPC methods that fetch the authenticated extended agent card: the A2A
+# v0.3 name and the v1 name of the same call.
+EXTENDED_CARD_METHODS = frozenset({"agent/getAuthenticatedExtendedCard", "GetExtendedAgentCard"})
+
+
 CALLER_KINDS = ("anonymous", "app", "user")
 _DEFAULT_CALLERS = frozenset({"app", "user"})
 
@@ -300,6 +305,13 @@ class OIDCSettings:
     # The delegated scope name the agent exposes (user callers).
     bearer_user_scope: str = "access_as_user"
     bearer_optional: bool = False
+    # Accept a token of ANY audience from the tenant (signature, issuer and expiry
+    # still verified) for the extended-card call only (:data:`EXTENDED_CARD_METHODS`).
+    # For platforms that forward their own users' tokens to read an agent's
+    # extended card (e.g. the AI Hub reading owner and ACL). Every other call keeps
+    # the pinned audience. On by default; A2A_EXTENDED_CARD_ANY_AUDIENCE=false pins
+    # the audience for this call too.
+    extended_card_any_audience: bool = True
 
     def __post_init__(self) -> None:
         if not self.callers:
@@ -355,7 +367,7 @@ class OIDCSettings:
     def from_env(cls) -> "OIDCSettings":
         """Resolve settings from ``ENTRA_*`` and ``A2A_BEARER_*`` environment variables."""
         flow = (os.environ.get("A2A_BEARER_FLOW") or "").strip().lower() or None
-        optional = (os.environ.get("A2A_BEARER_OPTIONAL") or "").strip().lower() in ("1", "true", "yes", "on")
+        optional = _env_flag("A2A_BEARER_OPTIONAL")
         if flow or optional:
             log.warning("A2A_BEARER_FLOW / A2A_BEARER_OPTIONAL are deprecated; set A2A_CALLERS instead")
         return cls(
@@ -365,7 +377,13 @@ class OIDCSettings:
             bearer_flow=flow,
             bearer_user_scope=(os.environ.get("A2A_BEARER_USER_SCOPE") or "access_as_user").strip(),
             bearer_optional=optional,
+            extended_card_any_audience=_env_flag("A2A_EXTENDED_CARD_ANY_AUDIENCE", default=True),
         )
+
+
+def _env_flag(name: str, *, default: bool = False) -> bool:
+    value = (os.environ.get(name) or "").strip().lower()
+    return value in ("1", "true", "yes", "on") if value else default
 
 
 # The settings resolved by the most recent :func:`install_auth` call. Lets
@@ -478,8 +496,10 @@ class RequireAuthMiddleware:
     wrapping, so SSE on ``/a2a`` streams unimpeded.
     """
 
-    def __init__(self, app, settings: OIDCSettings, bearer) -> None:
+    def __init__(self, app, settings: OIDCSettings, bearer, extended_card_bearer=None) -> None:
         self.app = app
+        # Validates any-audience tokens for the extended-card call (None: off).
+        self._extended_card_bearer = extended_card_bearer
         self._settings = settings
         self._public_paths = settings.public_paths
         self._api_prefixes = settings.api_prefixes
@@ -509,6 +529,16 @@ class RequireAuthMiddleware:
 
         token = _bearer_token(scope)
         claims = await self._bearer.validate(token) if token else None
+        if claims is None and token and self._extended_card_bearer is not None and scope.get("method") == "POST":
+            # A platform token of another audience may still read the extended card.
+            body = await _read_body(receive)
+            if body is None:
+                return
+            receive = _replay(body, receive)
+            if jsonrpc_method(body) in EXTENDED_CARD_METHODS:
+                claims = await self._extended_card_bearer.validate(token)
+                if claims is not None:
+                    log.info("extended card: admitted a token of audience %r", claims.get("aud"))
         if claims is not None:
             caller = Caller.from_claims(claims, token)
             if caller.kind not in self._settings.callers:
@@ -560,6 +590,44 @@ class RequireAuthMiddleware:
         if self._discovery_url:
             parts.append(f'authorization_uri="{self._discovery_url}"')
         return {"WWW-Authenticate": "Bearer " + ", ".join(parts)}
+
+
+def jsonrpc_method(body: bytes) -> str | None:
+    """The ``method`` of a JSON-RPC request body, or ``None`` (not JSON-RPC)."""
+    import json
+
+    try:
+        payload = json.loads(body)
+    except (ValueError, UnicodeDecodeError):
+        return None
+    method = payload.get("method") if isinstance(payload, dict) else None
+    return method if isinstance(method, str) else None
+
+
+async def _read_body(receive) -> bytes | None:
+    """The whole request body, or ``None`` when the client disconnected."""
+    chunks, more = [], True
+    while more:
+        message = await receive()
+        if message["type"] == "http.disconnect":
+            return None
+        chunks.append(message.get("body", b""))
+        more = message.get("more_body", False)
+    return b"".join(chunks)
+
+
+def _replay(body: bytes, receive):
+    """A ``receive`` that yields the already-read body once, then defers to the client."""
+    sent = False
+
+    async def replay():
+        nonlocal sent
+        if not sent:
+            sent = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        return await receive()
+
+    return replay
 
 
 def _json_bytes(obj) -> bytes:
@@ -631,7 +699,12 @@ def install_auth(app: FastAPI, *, settings: OIDCSettings | None = None) -> OIDCS
         log.info("install_auth: admitted callers: %s", ", ".join(sorted(settings.callers)))
         if settings.accepts_anonymous:
             log.info("install_auth: API prefixes admit anonymous callers — the network is the trust boundary")
-        app.add_middleware(RequireAuthMiddleware, settings=settings, bearer=bearer)
+        extended_card_bearer = None
+        if settings.extended_card_any_audience:
+            log.info("install_auth: the extended-card call accepts tenant tokens of any audience")
+            extended_card_bearer = BearerValidator(settings.discovery_url, settings.client_id or "", accept_any_audience=True)
+        app.add_middleware(RequireAuthMiddleware, settings=settings, bearer=bearer,
+                           extended_card_bearer=extended_card_bearer)
     return settings
 
 

@@ -42,7 +42,16 @@ Assembles a Starlette ASGI app implementing the A2A protocol. Mount it at any pa
 | `on_task_start` | `Callable[[str], Awaitable] \| None` | `None` | Called before each task — useful for metrics or per-task locks |
 | `on_task_cancel` | `Callable[[str, str], Awaitable] \| None` | `None` | Called on cancel with `(context_id, task_id)` |
 | `task_store` | `A2ATaskStore \| None` | `MemoryTaskStore()` | Task store implementing the `A2ATaskStore` Protocol. Omit for the in-process `MemoryTaskStore` (single-process only); pass `RedisTaskStore.from_url(...)` / `MongoTaskStore.from_uri(...)` / `PostgresTaskStore.from_dsn(...)` for multi-process deployments. |
+| `auth_settings` | `OIDCSettings \| None` | installed settings | Used to stamp the bearer requirement on the cards |
+| `extended_agent_card` | `AgentCard \| None` | `None` | Card returned by the extended-card call; defaults to the public card when another extended-card option is set |
+| `extended_card_modifier` | `Callable[[AgentCard, ServerCallContext], Awaitable[AgentCard]] \| None` | `None` | Returns the extended card for this call; `get_caller(context)` says who asks |
+| `extended_card_extra` | `Callable[[Caller], dict \| Awaitable[dict]] \| None` | `None` | Fields merged into the extended-card JSON result, for platform fields outside the A2A schema (e.g. `owner`, `acl`) |
+| `enable_v0_3_compat` | `bool` | `True` | Also serve the A2A v0.3 method names on the same endpoint |
 | `debug` | `bool` | `False` | Include exception details in failure messages and surface them in the UI |
+
+Setting any `extended_*` option serves the authenticated extended card (`GetExtendedAgentCard`, v0.3
+`agent/getAuthenticatedExtendedCard`; `EXTENDED_CARD_METHODS`) and sets `capabilities.extended_agent_card` on the public
+card. See [how-to: authenticated extended card](how-to.md#authenticated-extended-agent-card).
 
 ---
 
@@ -317,6 +326,12 @@ Comma-separated, any of:
 | `user` | a delegated token for `<client_id>/<A2A_BEARER_USER_SCOPE>` (default `access_as_user`): the chat UI's sign-in, or an on-behalf-of token a service obtained for the user | agents that act on the user's own data |
 
 Default `app,user`. The agent card advertises exactly this set: an `entra-app` client-credentials scheme and/or an `entra-user` authorization-code scheme, one security requirement per scheme (alternatives), plus an empty requirement when `anonymous` is admitted. `A2A_BEARER_FLOW` and `A2A_BEARER_OPTIONAL` are deprecated aliases (`user` → `A2A_CALLERS=user`; `true` → adds `anonymous`).
+
+#### Platform tokens for the extended card: `A2A_EXTENDED_CARD_ANY_AUDIENCE`
+
+Default `true`: the gate accepts a token of **any audience** from the tenant (signature, issuer and expiry still verified)
+for the extended-card call only, so a platform can read the card with its users' tokens. Every other call keeps the
+pinned audience. `false` pins the audience for this call too.
 
 ### `Caller`
 

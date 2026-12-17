@@ -95,6 +95,7 @@ from .server import (
 from .ui import a2a_ui, build_a2a_ui
 from .auth import (
     CALLER_KINDS,
+    EXTENDED_CARD_METHODS,
     Caller,
     OIDCSettings,
     apply_agent_card_security,
@@ -149,6 +150,7 @@ __all__ = [
     "OIDCSettings",
     "Caller",
     "CALLER_KINDS",
+    "EXTENDED_CARD_METHODS",
     "get_caller",
     "current_caller",
     # Meta

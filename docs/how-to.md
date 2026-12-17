@@ -13,6 +13,7 @@ Task-oriented recipes. For the full surface of each function, see the [API refer
 - [File attachments](#file-attachments)
 - [UI rendering conventions](#ui-rendering-conventions)
 - [Lifecycle hooks](#lifecycle-hooks)
+- [Authenticated extended agent card](#authenticated-extended-agent-card)
 - [Choosing a task store](#choosing-a-task-store)
 - [Durable agent execution](#durable-agent-execution)
 - [Debug mode](#debug-mode)
@@ -850,6 +851,45 @@ async def invoke(prompt: str, context: RequestContext) -> str:
     elif who.is_app:
         log.info("called by service %s", who.app_id)
     ...
+```
+
+---
+
+## Authenticated extended agent card
+
+The public card at `/.well-known/agent-card.json` is for everyone. A2A also lets an agent give **authenticated** callers
+a richer card, through the JSON-RPC call `GetExtendedAgentCard` (v0.3: `agent/getAuthenticatedExtendedCard`). A platform
+uses it to read what only members may see, for example the AI Hub reading an agent's owner and access groups.
+
+```python
+from fast_a2a_app import build_a2a_app, get_caller
+
+async def members_card(card, context):          # optional: the card for this caller
+    if get_caller(context).is_user:
+        card.description += " Ask me about your open items."
+    return card
+
+def ai_hub_fields(caller):                      # optional: fields outside the A2A schema
+    return {"owner": "team@example.com", "acl": {"groups_use": ["*"]}}
+
+app.mount("/a2a", build_a2a_app(
+    agent_card=card, stream_invoke=...,
+    extended_card_modifier=members_card,
+    extended_card_extra=ai_hub_fields,
+))
+```
+
+Any of `extended_agent_card`, `extended_card_modifier`, `extended_card_extra` turns the call on, and the public card
+then says so (`capabilities.extendedAgentCard: true`). Both method names are answered; a v0.3 caller gets the card in
+the v0.3 shape. The fields from `extended_card_extra` are merged on top of the card in the JSON result.
+
+The call sits behind the auth gate like every A2A call, with one difference: by default it also accepts a token of
+another audience from the same tenant (signature, issuer and expiry still checked), because platforms such as the AI
+Hub read the card with their own users' tokens. Every other call keeps this agent's audience. To pin the audience for
+this call too:
+
+```bash
+A2A_EXTENDED_CARD_ANY_AUDIENCE=false
 ```
 
 ---

@@ -87,11 +87,13 @@ from a2a.types import (
     TaskStatus,
     TaskStatusUpdateEvent,
 )
-from starlette.routing import Router
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+from starlette.routing import Route, Router
 
 from .task_stores import A2ATaskStore, MemoryTaskStore
 from .utils import _current_executor, _current_task_id
-from ..auth import _current_caller, get_caller
+from ..auth import EXTENDED_CARD_METHODS, Caller, _current_caller, get_caller, jsonrpc_method
 
 log = logging.getLogger(__name__)
 
@@ -1266,6 +1268,11 @@ def build_a2a_app(
     on_task_recover: Callable[[str, A2ATaskStore], Awaitable[None]] | None = None,
     task_store: A2ATaskStore | None = None,
     auth_settings: object | None = None,
+    # ── Authenticated extended agent card (A2A GetExtendedAgentCard) ──────────
+    extended_agent_card: AgentCard | None = None,
+    extended_card_modifier: Callable[[AgentCard, ServerCallContext], Awaitable[AgentCard]] | None = None,
+    extended_card_extra: Callable[[Caller], dict | Awaitable[dict]] | None = None,
+    enable_v0_3_compat: bool = True,
     debug: bool = False,
 ):
     """Assemble a Starlette ASGI app handling all A2A JSON-RPC methods.
@@ -1354,6 +1361,30 @@ def build_a2a_app(
     ``TASK_STATE_FAILED`` (no-op if the hook already wrote a terminal
     state), so the UI always unsticks.
 
+    Authenticated extended agent card
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    A2A lets an agent hand authenticated callers a richer card than the public
+    one (JSON-RPC ``GetExtendedAgentCard``, v0.3 ``agent/getAuthenticatedExtendedCard``;
+    both are served). It is on when any of these is given, and the public card
+    then advertises ``capabilities.extended_agent_card``:
+
+    ``extended_agent_card``
+        The extended card. Defaults to the public card.
+    ``extended_card_modifier(card, context)``
+        Async; returns the card for this call (``get_caller(context)`` says who
+        asks). Receives a copy, so in-place edits are fine.
+    ``extended_card_extra(caller)``
+        Sync or async; returns fields merged into the JSON result on top of the
+        card. For platform fields outside the A2A schema, e.g. the AI Hub's
+        ``owner`` and ``acl``. A field it returns replaces the card's field.
+
+    The call sits behind the auth gate like every A2A call. A platform that
+    forwards tokens minted for another audience needs
+    ``A2A_EXTENDED_CARD_ANY_AUDIENCE=true`` (see :class:`OIDCSettings`).
+
+    ``enable_v0_3_compat`` (default ``True``) also serves the A2A v0.3 method
+    names on the same endpoint, for clients that still speak v0.3.
+
     Set ``debug=True`` to include exception details in agent failure messages.
     """
     # Stamp the OAuth2 requirement on the card when a bearer audience is
@@ -1365,6 +1396,19 @@ def build_a2a_app(
     enriched_card = type(agent_card)()
     enriched_card.CopyFrom(agent_card)
     agent_card = apply_agent_card_security(enriched_card, auth_settings)
+    serves_extended = any(x is not None for x in (extended_agent_card, extended_card_modifier, extended_card_extra))
+    extended_card: AgentCard | None = None
+    if serves_extended:
+        agent_card.capabilities.extended_agent_card = True
+        extended_card = type(agent_card)()
+        if extended_agent_card is not None:
+            extended_card.CopyFrom(extended_agent_card)
+            extended_card = apply_agent_card_security(extended_card, auth_settings)
+            extended_card.capabilities.extended_agent_card = True
+        else:
+            extended_card.CopyFrom(agent_card)
+        if enable_v0_3_compat:
+            _add_v0_3_interfaces(extended_card)
 
     resolved_prompt_builder = prompt_builder or _make_default_prompt_builder(
         system_prompt=system_prompt,
@@ -1387,10 +1431,59 @@ def build_a2a_app(
         on_task_recover=on_task_recover,
         agent_card=agent_card,
         request_context_builder=ContextAwareRequestContextBuilder(resolved_store),
+        extended_agent_card=extended_card,
+        extended_card_modifier=extended_card_modifier,
     )
-    return Router(routes=(
-        create_agent_card_routes(agent_card) +
-        create_jsonrpc_routes(
-            request_handler, rpc_url="/", context_builder=CallerAwareServerCallContextBuilder(),
-        )
-    ))
+    rpc_routes = create_jsonrpc_routes(
+        request_handler, rpc_url="/", context_builder=CallerAwareServerCallContextBuilder(),
+        enable_v0_3_compat=enable_v0_3_compat,
+    )
+    if extended_card_extra is not None:
+        rpc_routes = [_with_extended_card_extra(route, extended_card_extra) for route in rpc_routes]
+    return Router(routes=create_agent_card_routes(agent_card) + rpc_routes)
+
+
+def _add_v0_3_interfaces(card: AgentCard) -> None:
+    """Give a v0.3 caller an interface it can use: the SDK renders the card for a
+    v0.3 call only from interfaces without a version or with a legacy one. The
+    endpoint serves both dialects, so each JSON-RPC interface gets a ``0.3`` twin
+    (same URL), unless the author declared a legacy interface already."""
+    from a2a.utils.constants import PROTOCOL_VERSION_0_3
+
+    current = list(card.supported_interfaces)
+    if any(not i.protocol_version or i.protocol_version.startswith("0.") for i in current):
+        return
+    for interface in current:
+        if interface.protocol_binding.upper() == "JSONRPC":
+            twin = card.supported_interfaces.add()
+            twin.CopyFrom(interface)
+            twin.protocol_version = PROTOCOL_VERSION_0_3
+
+
+def _with_extended_card_extra(route: Route, extra: Callable[[Caller], dict | Awaitable[dict]]) -> Route:
+    """Wrap the JSON-RPC route so the extended-card result carries ``extra(caller)``.
+
+    The SDK answers the call (both dialects, its own card serialization); the
+    extra fields are merged into the JSON ``result`` afterwards, because they
+    lie outside the typed ``AgentCard`` schema. Other methods pass untouched.
+    """
+    dispatch = route.endpoint
+
+    async def endpoint(request: Request) -> Response:
+        method = jsonrpc_method(await request.body())  # Starlette caches the body for the dispatcher
+        response = await dispatch(request)
+        if method not in EXTENDED_CARD_METHODS or not isinstance(response, JSONResponse):
+            return response
+        import json
+
+        payload = json.loads(response.body)
+        if not isinstance(payload, dict) or not isinstance(payload.get("result"), dict):
+            return response  # an error (e.g. not authenticated / not configured): as the SDK said it
+        caller = request.scope.get("state", {}).get("caller")
+        fields = extra(caller if isinstance(caller, Caller) else Caller.anonymous())
+        if inspect.isawaitable(fields):
+            fields = await fields
+        payload["result"] = {**payload["result"], **(fields or {})}
+        return JSONResponse(payload, status_code=response.status_code)
+
+    return Route(route.path, endpoint=endpoint, methods=list(route.methods or ["POST"]))
