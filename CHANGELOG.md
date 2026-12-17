@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.17.1
+
+### Added
+
+- `BusinessAgents.is_admin(caller)` for agent-specific administrators, and `on_deleted(id)` (sync or async) to release
+  what the agent keeps per business agent.
+- `BusinessAgentService.handle_command(text, caller, business_agent)`: with `BusinessAgents(commands=False)` an agent
+  runs the business-agent chat commands itself, in its own order (e.g. never on overheard messages).
+
+### Changed
+
+- Chat changes (`/create`, `/settings`, `/delete`) need a signed-in user or an administrator. A chat bridge calls with
+  its own app token on behalf of anyone in the room, so an app token is no longer enough.
+
+### Fixed
+
+- Ids that are the first segment of a router added with `include_router` (e.g. `/dev`) are reserved again on
+  FastAPI >= 0.168, which wraps included routers lazily; such an id could be created as a business agent before.
+
 ## 0.17.0
 
 ### Added
@@ -14,11 +33,7 @@
     `ETag` / `If-Match` and 409 on a lost race;
   - the per-business-agent A2A endpoints, cached by version, and `url`, `owner` and `acl` on every extended card.
 - **Chat commands** `/create`, `/config`, `/settings`, `/delete`, `/agents`, on the same service as the routes.
-  Changes need a signed-in user (or an administrator): a chat bridge's app token is not enough.
-  `BusinessAgents(commands=False)` turns the automatic handling off; the agent can then run them itself, in its own
-  order, with `service.handle_command(text, caller, business_agent)`.
-- `BusinessAgents.is_admin(caller)` for agent-specific administrators, and `on_deleted(id)` to release what the agent
-  keeps per business agent.
+  `BusinessAgents(commands=False)` turns them off.
 - **`get_business_agent(context)` / `current_business_agent()`**: the active business agent (`id`, `config` with schema
   defaults, `owner`, `acl`, `card`), or `None` on the foundational endpoint.
 - **Config stores on the task store's database**: `MemoryConfigStore`, `SqliteConfigStore` (same connection and writer
