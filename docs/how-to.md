@@ -15,6 +15,7 @@ Task-oriented recipes. For the full surface of each function, see the [API refer
 - [Lifecycle hooks](#lifecycle-hooks)
 - [Authenticated extended agent card](#authenticated-extended-agent-card)
 - [Business agents](#business-agents)
+- [Tracing (OpenTelemetry)](#tracing-opentelemetry)
 - [Choosing a task store](#choosing-a-task-store)
 - [Durable agent execution](#durable-agent-execution)
 - [Debug mode](#debug-mode)
@@ -1026,6 +1027,100 @@ never match, so the chat UI's files stay reachable.
   `mount_a2a`, and before the chat UI is mounted at `/`.
 
 The [`business-agent` example](../examples/business-agent/) runs all of this on SQLite without an API key.
+
+---
+
+## Tracing (OpenTelemetry)
+
+When one agent asks another and the answer fails or is slow, you need to see the whole chain: who called,
+which agent answered, and where the time went (model, tools, downstream calls). fast_a2a_app traces every
+agent built on it, without code of your own, and links the agents of one request into one trace.
+
+### Turning it on
+
+In the AI Hub Kubernetes clusters there is nothing to do: spans go to the cluster's OpenTelemetry collector
+(`http://otel-collector.observability:4318`), which forwards them to Tempo. Name the service after the
+container, so traces line up with its logs and metrics:
+
+```bash
+OTEL_SERVICE_NAME=obsy-agent        # default: the agent card's name as a slug ("Obsy Agent" → obsy-agent)
+```
+
+Anywhere else, set the endpoint (OTLP over HTTP):
+
+```bash
+OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318
+```
+
+| Variable | Effect |
+|---|---|
+| `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | where spans go. Default in Kubernetes: the cluster collector; elsewhere none (nothing exported) |
+| `OTEL_SERVICE_NAME` | the service in Tempo. Default: the agent card's name as a slug |
+| `OTEL_TRACES_EXPORTER=none` | record trace context, export nothing |
+| `OTEL_SDK_DISABLED=true` | no tracing at all |
+| `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=true` | also record prompts, tool arguments and results (off by default) |
+| `OTEL_INSTRUMENTATION_A2A_SDK_ENABLED=false` | drop the a2a-sdk's own spans (on by default) |
+
+Tracing starts when `build_a2a_app` runs. To pick the service name in code, call
+`configure_tracing(service_name="my-agent")` before it.
+
+### What a trace shows
+
+| Span | From | Carries |
+|---|---|---|
+| `a2a SendMessage`, `a2a GetTask`, … (server) | fast_a2a_app, per request to the A2A endpoint | `rpc.method`, `rpc.jsonrpc.request_id`, `rpc.jsonrpc.error_code` / `_message`, `http.response.status_code`, `user_agent.original`, `client.address`, `a2a.agent.name`, `a2a.business_agent.id`, and who called: `a2a.caller.kind`, `.app_id`, `.app_name`, `.tenant_id`, `.user_id` (the user's oid; never names or emails) |
+| `a2a.server.…` | the a2a-sdk itself | the SDK's request handling and event queue |
+| `a2a.execute` | fast_a2a_app, per agent run | `a2a.task_id`, `a2a.context_id`, `a2a.business_agent.id`, `a2a.task.state` (`completed` / `failed` / `canceled`), the exception when it failed |
+| `chat <model>`, `running tool` / `execute_tool <name>` | pydantic-ai | one span per model request and per tool call, with token usage |
+| `POST`, `GET` (client) | httpx | every outgoing HTTP call: other agents, the LLM API, Loki, … |
+
+The server span continues the caller's trace from its `traceparent` header, and every outgoing httpx request
+carries `traceparent`. So when agent A asks agent B, B's spans sit below A's call in the same trace, and an
+error such as `-32601 Method not found` on B shows the `a2a.caller.app_id` that sent it. A streamed answer's
+server span lasts until the last event is sent.
+
+In Tempo (TraceQL):
+
+```text
+{ resource.service.name = "image-generation-agent" && span.rpc.jsonrpc.error_code = -32601 }   # who probes with unknown methods
+{ span.a2a.task_id = "…" }                                                                      # one task, across agents
+{ resource.service.name = "obsy-agent" && name = "a2a.execute" && duration > 30s }              # slow runs
+```
+
+### Tools of other frameworks
+
+pydantic-ai is traced already. Wrap the tools of any other framework with `traced_tool`:
+
+```python
+from fast_a2a_app import traced_tool
+
+@traced_tool
+async def search_logs(query: str) -> list[str]: ...
+
+@traced_tool(name="weather")
+def get_weather(city: str) -> dict: ...
+```
+
+Each call is a span `execute_tool <name>`; an exception marks it failed and is re-raised.
+
+### HTTP clients other than httpx
+
+httpx (and everything built on it: the a2a-sdk client, the OpenAI and Anthropic SDKs) carries the trace by
+itself. For another client, add the headers:
+
+```python
+from fast_a2a_app import inject_trace_headers
+
+async with aiohttp.ClientSession() as session:
+    await session.post(url, json=payload, headers=inject_trace_headers({"Authorization": token}))
+```
+
+### With a tracer provider of your own
+
+If the app sets up OpenTelemetry itself before `build_a2a_app` (logfire, an SDK's own setup), fast_a2a_app keeps
+that provider and adds its spans to it. Its pydantic-ai instrumentation is left as it is too. Without an
+endpoint of the app's own, the default endpoint is put into the process environment
+(`OTEL_EXPORTER_OTLP_ENDPOINT`), so a setup that runs later exports to the same collector.
 
 ---
 

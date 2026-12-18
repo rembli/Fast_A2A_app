@@ -19,6 +19,7 @@ The [Agent2Agent (A2A) protocol](https://a2a-protocol.org/) is HTTP for AI agent
 - 📡 **Real protocol, not a mock.** Streaming SSE, multi-turn history, cross-instance cancel, reload recovery, agent-card discovery — built on `a2a-sdk` 1.0.x.
 - 🔐 **Optional Entra sign-in, one call.** `install_auth(app)` adds a bearer-token gate and the chat UI signs users in with MSAL.js (SPA flow, no client secret). `A2A_CALLERS` says who may call: `anonymous`, `app` (managed identity / client credentials) and/or `user` (signed-in or on-behalf-of); the agent card advertises exactly that, and `get_caller(context)` tells your agent which service and which user is calling. Off by default; on when you set `ENTRA_CLIENT_ID` and `ENTRA_TENANT_ID`.
 - 🏢 **Business agents for the AI Hub, one call.** `mount_business_agents(app, a2a, BusinessAgents(schema=...))` serves the Agent Library contract: people create configured copies of your agent (own card, owner, access groups, endpoint at `/{id}/a2a`) over HTTP or with `/create` in the chat, stored on the task store's database. Your code reads the active one with `get_business_agent(context)`.
+- 🔭 **Traced across agents.** OpenTelemetry spans for every A2A call (method, caller, JSON-RPC error), every agent run, pydantic-ai model and tool calls, and outgoing HTTP. `traceparent` flows from agent to agent, so one request is one trace. In the AI Hub clusters spans go to the OTel collector by default; elsewhere set `OTEL_EXPORTER_OTLP_ENDPOINT`.
 - 💾 **Pluggable persistence.** In-process `MemoryTaskStore` (default), single-file `SqliteTaskStore` (survives restarts, no server), or `Redis` / `Mongo` / `Postgres` for a horizontally scaled fleet.
 
 ---
@@ -167,7 +168,7 @@ Then prompt your agent: *"Use the fast-a2a-app skill to scaffold a pydantic-ai-b
 - **[Design choices](docs/design.md)** — what the library is, what it isn't, and the trade-offs behind those decisions
 - **[Architecture](docs/architecture.md)** — module layout, storage, conversation history injection, the streaming pipeline
 - **[API reference](docs/api.md)** — every public symbol with parameters and examples
-- **[How-to guides](docs/how-to.md)** — prompt management, multi-part artifacts, image uploads, progress reporting, custom storage backends
+- **[How-to guides](docs/how-to.md)** — prompt management, multi-part artifacts, image uploads, progress reporting, tracing, custom storage backends
 
 ---
 

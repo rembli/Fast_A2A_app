@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.18.0
+
+### Added
+
+- **OpenTelemetry tracing for every agent**, set up by `build_a2a_app`:
+  - a server span per A2A request (`a2a SendMessage`, …) that continues the caller's `traceparent` and records the
+    JSON-RPC method, request id and error code, the HTTP status, and who called (`a2a.caller.kind`, `app_id`,
+    `app_name`, `tenant_id`, `user_id`; no names or emails). A streamed answer is timed to its last event;
+  - an `a2a.execute` span per agent run with task id, context id, business agent id and final state;
+  - httpx instrumentation: outgoing calls (other agents, LLM APIs) get client spans and carry `traceparent`, so
+    the called agent joins the trace;
+  - pydantic-ai instrumentation (model requests and tool calls), unless the app instrumented it already. Prompts and
+    tool payloads only with `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=true`;
+  - the a2a-sdk's own spans and an app's own tracer provider (e.g. logfire) are kept and share the one endpoint.
+- Export over OTLP/HTTP to `OTEL_EXPORTER_OTLP_ENDPOINT`. In Kubernetes without one, the default is the AI Hub
+  cluster collector `http://otel-collector.observability:4318`. `OTEL_SERVICE_NAME` defaults to the agent card's
+  name as a slug. `OTEL_TRACES_EXPORTER=none` / `OTEL_SDK_DISABLED=true` turn it off.
+- `configure_tracing(service_name=None)`, `traced_tool` (spans for tools of other frameworks) and
+  `inject_trace_headers(headers)` (for HTTP clients other than httpx).
+- New dependencies: `opentelemetry-api`, `opentelemetry-sdk`, `opentelemetry-exporter-otlp-proto-http`,
+  `opentelemetry-instrumentation-httpx`.
+
 ## 0.17.1
 
 ### Added

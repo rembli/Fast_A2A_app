@@ -20,6 +20,8 @@ from fast_a2a_app import (
     get_user_input, get_task_history, format_history,
     # Progress
     report_progress,
+    # Tracing (OpenTelemetry)
+    configure_tracing, traced_tool, inject_trace_headers,
     # Storage / executor (lower-level)
     A2ATaskStore,
     MemoryTaskStore, RedisTaskStore, MongoTaskStore, PostgresTaskStore,
@@ -475,6 +477,31 @@ Each can also be built on its own: `SqliteConfigStore.from_path(...)`, `Postgres
 What `build_a2a_app` returns: a Starlette `Router` that also keeps its `build_kwargs` and `task_store`.
 `variant(**overrides)` builds a sibling with some arguments replaced; `adopt(other)` serves `other`'s endpoint in place.
 `mount_business_agents` uses both; agent code rarely needs them.
+
+---
+
+## Tracing
+
+See [Tracing (OpenTelemetry)](how-to.md#tracing-opentelemetry) for what is traced and the environment variables.
+
+### `configure_tracing(service_name=None) -> bool`
+
+Sets up tracing for the process, once; `build_a2a_app` calls it with the agent card's name, and later calls
+return the first result. Exports over OTLP/HTTP to `OTEL_EXPORTER_OTLP_ENDPOINT`; in Kubernetes without one, to
+`tracing.DEFAULT_OTLP_ENDPOINT` (`http://otel-collector.observability:4318`). Keeps a tracer provider the app
+installed first. Instruments httpx (client spans, `traceparent` on every request) and pydantic-ai (unless already
+instrumented). `service_name` applies only when neither `OTEL_SERVICE_NAME` nor `service.name` in
+`OTEL_RESOURCE_ATTRIBUTES` is set. Returns `True` when spans are recorded.
+
+### `traced_tool(fn=None, *, name=None)`
+
+Decorator for sync and async tool functions: each call is a span `execute_tool <name>` (`gen_ai.tool.name`), failed
+when the function raises. For frameworks other than pydantic-ai, which is traced already.
+
+### `inject_trace_headers(headers=None) -> dict`
+
+Adds `traceparent` (and `tracestate`) of the current span to `headers` and returns them, for HTTP clients other
+than httpx.
 
 ---
 

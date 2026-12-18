@@ -11,6 +11,7 @@ This document describes how fast_a2a_app is laid out internally — the runtime 
 | `fast_a2a_app.server.artifacts` | Artifact builders + typed-artifact registry. Embedded primitives (`text`, `data`, `file`, `image`) in `_core.py`; specialised types each in their own `<TAG>.py` file with autodiscover at import time |
 | `fast_a2a_app.ui` | Self-contained browser chat UI — single HTML file, no build step |
 | `fast_a2a_app.ui.renderers` | One `<TAG>.js` per typed artifact. `build_a2a_ui` concatenates them into the served HTML at build time so `index.html` carries only the standard / embedded artifact rendering |
+| `fast_a2a_app.tracing` | OpenTelemetry: process setup (OTLP exporter, httpx and pydantic-ai instrumentation), the server span `A2AApp` opens per request, the `a2a.execute` span of the executor |
 | `fast_a2a_app._sdk_compat` | Startup monkey-patch fixing a protobuf C-extension incompatibility in a2a-sdk 1.0.2; safe no-op on future SDK versions |
 
 ## Runtime topology
@@ -42,6 +43,29 @@ Built on `a2a-sdk` 1.0.x:
 | `SubscribeToTask` | Reconnect to an in-flight stream after a network blip |
 | `GetTask` | Snapshot fallback for page-reload recovery |
 | `.well-known/agent-card.json` | Agent discovery |
+
+## Tracing
+
+`build_a2a_app` calls `configure_tracing` once per process. It installs an OTLP/HTTP exporter on the global tracer
+provider, unless the app installed a provider first, and instruments httpx and pydantic-ai. Everything (our spans,
+the a2a-sdk's, pydantic-ai's, httpx's) uses that one provider, so it all reaches the same endpoint.
+
+`A2AApp.__call__` wraps each HTTP request in a server span. It extracts the W3C trace context from the headers,
+reads the JSON-RPC body once and replays it to the routes, and records the caller from `scope["state"]` (set by the
+bearer gate), the HTTP status, and the JSON-RPC error of a JSON response. Because the span wraps the whole ASGI
+call, a streamed response is timed to its end, and tasks the SDK starts for the request inherit its context.
+`ConfigurableAgentExecutor.execute` opens `a2a.execute` around the agent run and records the final task state.
+
+```
+a2a SendMessage                (server, caller's traceparent)
+└── a2a.server.… (a2a-sdk)
+    └── a2a.execute            (task id, state)
+        ├── chat gpt-5         (pydantic-ai)
+        ├── running tool       (pydantic-ai)
+        │   └── POST           (httpx → next agent, carries traceparent)
+        │       └── a2a SendMessage   (the next agent's server span)
+        └── …
+```
 
 ## Storage layer
 

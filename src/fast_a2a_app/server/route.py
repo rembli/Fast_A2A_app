@@ -91,6 +91,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Mount, Route, Router
 
+from .. import tracing
 from .task_stores import A2ATaskStore, MemoryTaskStore
 from .utils import _current_executor, _current_task_id
 from ..auth import EXTENDED_CARD_METHODS, Caller, _current_caller, get_caller, jsonrpc_method
@@ -381,6 +382,13 @@ class ConfigurableAgentExecutor(AgentExecutor):
 
     async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:
         """Run the agent for one A2A task, emitting task/status/artifact events."""
+        call_context = getattr(context, "call_context", None)
+        with tracing.task_span(
+            context.task_id, context.context_id, getattr(call_context, "state", None)
+        ):
+            await self._execute(context, event_queue)
+
+    async def _execute(self, context: RequestContext, event_queue: EventQueue) -> None:
         message = context.message
         if message is None:
             raise ValueError("A2A request did not include a message")
@@ -421,6 +429,7 @@ class ConfigurableAgentExecutor(AgentExecutor):
                         prompt, context, event_queue, task_id, context_id
                     )
                     if streamed:
+                        tracing.set_task_state("completed")
                         await event_queue.enqueue_event(
                             TaskStatusUpdateEvent(
                                 task_id=task_id,
@@ -434,6 +443,7 @@ class ConfigurableAgentExecutor(AgentExecutor):
                     return
                 response = await self._invoke(prompt, context)
             except Exception as exc:
+                tracing.set_task_state("failed", exc)
                 log.exception(
                     "A2A executor failed (task=%s context=%s)", task_id, context_id
                 )
@@ -471,6 +481,7 @@ class ConfigurableAgentExecutor(AgentExecutor):
                         artifact=artifact,
                     )
                 )
+            tracing.set_task_state("completed")
             await event_queue.enqueue_event(
                 TaskStatusUpdateEvent(
                     task_id=task_id,
@@ -550,6 +561,7 @@ class ConfigurableAgentExecutor(AgentExecutor):
         try:
             await asyncio_task
         except asyncio.CancelledError:
+            tracing.set_task_state("canceled")
             with contextlib.suppress(Exception):
                 await event_queue.enqueue_event(
                     TaskStatusUpdateEvent(
@@ -1404,6 +1416,7 @@ def build_a2a_app(
     from ..auth import apply_agent_card_security
 
     build_kwargs = {k: v for k, v in locals().items() if k in _BUILD_PARAMS}
+    tracing.configure_tracing(service_name=agent_card.name)
     enriched_card = type(agent_card)()
     enriched_card.CopyFrom(agent_card)
     agent_card = apply_agent_card_security(enriched_card, auth_settings)
@@ -1467,6 +1480,15 @@ class A2AApp(Router):
         super().__init__(routes=routes)
         self.build_kwargs = build_kwargs
         self.task_store = task_store
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await super().__call__(scope, receive, send)
+            return
+        card = self.build_kwargs.get("agent_card")
+        await tracing.trace_a2a_request(
+            super().__call__, scope, receive, send, agent_name=getattr(card, "name", None) or None
+        )
 
     def variant(self, **overrides) -> "A2AApp":
         """A new app built with this app's arguments, ``overrides`` replacing some of them."""

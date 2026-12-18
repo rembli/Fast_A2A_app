@@ -113,6 +113,7 @@ from .business import (
     get_business_agent,
     mount_business_agents,
 )
+from .tracing import configure_tracing, inject_trace_headers, traced_tool
 from .auth import (
     CALLER_KINDS,
     EXTENDED_CARD_METHODS,
@@ -192,6 +193,10 @@ __all__ = [
     "EXTENDED_CARD_METHODS",
     "get_caller",
     "current_caller",
+    # Tracing (OpenTelemetry)
+    "configure_tracing",
+    "traced_tool",
+    "inject_trace_headers",
     # Meta
     "__version__",
 ]

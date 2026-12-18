@@ -403,6 +403,11 @@ Boot: `poetry install && poetry run uvicorn main:app --reload --port 8000` → o
 | `task_store`        | `MemoryTaskStore`    | pass `RedisTaskStore.from_url(...)` / `Mongo` / `Postgres` for multi-process |
 | `debug`             | `False`              | dev only — surfaces tracebacks in UI failure messages                |
 
+**Tracing.** Built in; no code needed. Set `OTEL_SERVICE_NAME=<container name>` in the deployment (outside the AI
+Hub clusters also `OTEL_EXPORTER_OTLP_ENDPOINT`). pydantic-ai tools are traced; wrap tools of other frameworks with
+`@traced_tool`. Use httpx for outgoing calls (or `inject_trace_headers(...)`) so the called agent joins the trace.
+See `docs/how-to.md#tracing-opentelemetry`.
+
 **Business agents (AI Hub Agent Library).** When the agent should be configurable per team/project in the AI Hub,
 do not hand-write Library routes. Declare a JSON Schema and call
 `mount_business_agents(app, a2a, BusinessAgents(schema=..., validate=..., owner=..., acl=...))` next to
